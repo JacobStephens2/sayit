@@ -38,6 +38,11 @@ retry, and idle unload).
 generates samples, fits text, and quiesces (live MLX adapter in production,
 scripted adapter in tests).
 
+# Backend speech queue
+
+**Speech queue** is the backend owner of speech job ordering, long-text
+confirmation, job status, and journal recovery.
+
 # Model installation
 
 ## Language

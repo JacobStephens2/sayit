@@ -1129,9 +1129,11 @@ struct BackendServiceCommandTests {
                     job.id,
                     service: fixture.service
                 )
+                #expect(isAccepted(await fixture.service.handle(.init(command: .cancelJob(job.id)))))
                 let jobs = try jobList(
                     await fixture.service.handle(.init(command: .jobs))
                 )
+                #expect(jobs.first(where: { $0.id == job.id })?.state == .failed)
                 #expect(
                     jobs.first(where: { $0.id == job.id })?.errorCode == code
                 )
@@ -1191,6 +1193,7 @@ struct BackendServiceCommandTests {
         )
 
         let unknown = UUID()
+        #expect(isAccepted(await fixture.service.handle(.init(command: .cancelJob(unknown)))))
         #expect(
             try failure(
                 await fixture.service.handle(
@@ -1318,7 +1321,7 @@ struct BackendServiceCommandTests {
                         SpeechSubmission(
                             text: "Speak now.",
                             source: .commandLine,
-                            queuePolicy: .replaceAll
+                            queuePolicy: .interruptCurrent
                         )
                     )
                 )
@@ -1331,9 +1334,13 @@ struct BackendServiceCommandTests {
             await fixture.service.handle(.init(command: .jobs))
         )
 
-        #expect(replaced.queuedJobs.isEmpty)
+        #expect(replaced.queuedJobs.map(\.id) == [queued.id])
         #expect(jobs.first(where: { $0.id == pausedJob.id })?.state == .canceled)
-        #expect(jobs.first(where: { $0.id == queued.id })?.state == .canceled)
+        #expect(jobs.first(where: { $0.id == queued.id })?.state == .queued)
+        _ = await fixture.service.handle(.init(command: .clear))
+        _ = try await waitForServiceSnapshot(fixture.service) {
+            $0.activeJob?.id == queued.id
+        }
         _ = await fixture.service.handle(.init(command: .clear))
     }
 
