@@ -20,7 +20,7 @@ public final class SayItBackendService: SayItService {
     private let apiTokenStore = APITokenStore()
     private let apiTokenRevocationRegistry = APITokenRevocationRegistry()
     private let settingsStore: BackendSettingsStore
-    private let jobJournalStore: JobJournalStore
+    private let speechQueue: SpeechQueue
     private let communityModelResolver = CommunityModelResolver()
     private let logger = Logger(
         subsystem: "sh.sayit.mac.agent",
@@ -37,11 +37,7 @@ public final class SayItBackendService: SayItService {
     private var jobTask: Task<Void, Never>?
     private var modelTransitionTask: Task<Void, Error>?
     private var modelTransitionSequence: UInt64 = 0
-    private var jobsByID: [UUID: SpeechJob] = [:]
-    private var jobOrder: [UUID] = []
-    private var pendingJobs: [UUID: PendingSpeechJob] = [:]
-    private var queuedJobIDs: [UUID] = []
-    private var activeJobID: UUID?
+    private var isCancelingActiveSpeech = false
     private var activeRequest: SpeechRequest?
     private var playbackCompletionJobID: UUID?
     private var playbackCompletionContinuation: CheckedContinuation<
@@ -173,7 +169,11 @@ public final class SayItBackendService: SayItService {
 
         self.catalog = catalog
         self.settingsStore = settingsStore
-        self.jobJournalStore = jobJournalStore
+        speechQueue = SpeechQueue(journalStore: jobJournalStore) { interruptedIDs in
+            for id in interruptedIDs {
+                try? history.markIncomplete(id: id, state: .canceled)
+            }
+        }
         self.history = history
         self.voiceProfiles = voiceProfiles
         huggingFaceTokenStore = tokenStore
@@ -194,7 +194,6 @@ public final class SayItBackendService: SayItService {
             fileURL: directories.diagnostics.appending(path: "events.jsonl")
         )
 
-        restoreJobJournal()
         applyPlaybackSettings(settingsStore.value)
         let initialSettings = settingsStore.value
         Task { [synthesizer = resolvedSynthesizer, textCleaner] in
@@ -438,7 +437,7 @@ public final class SayItBackendService: SayItService {
         case .submit(let submission):
             return .job(try await submit(submission))
         case .jobs:
-            return .jobs(jobOrder.compactMap { jobsByID[$0] })
+            return .jobs(speechQueue.jobs)
         case .confirmJob(let id):
             try confirmJob(id)
             return .accepted
@@ -460,7 +459,7 @@ public final class SayItBackendService: SayItService {
             return .accepted
         case .clearError:
             errorMessage = nil
-            if activeJobID == nil {
+            if speechQueue.activeJobID == nil {
                 statusText = "Ready to speak"
             }
             revision &+= 1
@@ -618,7 +617,7 @@ public final class SayItBackendService: SayItService {
 
     private var voiceStudioIsBusy: Bool {
         if voiceStudioTask != nil { return true }
-        guard activeJobID != nil else { return false }
+        guard speechQueue.activeJobID != nil else { return false }
         return ![PlaybackState.paused, .finished, .failed].contains(playback.state)
     }
 
@@ -1485,29 +1484,13 @@ public final class SayItBackendService: SayItService {
         switch submission.queuePolicy {
         case .enqueue:
             break
-        case .interruptCurrent:
+        case .interruptCurrent, .replaceAll:
             await cancelActiveJob(startNext: false)
-        case .replaceAll:
-            await cancelActiveJob(startNext: false)
-            cancelQueuedJobs()
         }
 
         let title = SpeechTitleGenerator().title(from: submission.text)
-        let job = SpeechJob(source: submission.source, title: title)
-        jobsByID[job.id] = job
-        jobOrder.insert(job.id, at: 0)
-        pendingJobs[job.id] = PendingSpeechJob(
-            submission: submission,
-            cleanedText: nil
-        )
-        if submission.queuePolicy == .interruptCurrent {
-            queuedJobIDs.insert(job.id, at: 0)
-        } else {
-            queuedJobIDs.append(job.id)
-        }
-        trimJobHistory()
+        let job = speechQueue.submit(submission, title: title)
         revision &+= 1
-        persistJobJournal()
         startNextJobIfNeeded()
         return job
     }
@@ -1515,70 +1498,46 @@ public final class SayItBackendService: SayItService {
     private func startNextJobIfNeeded() {
         guard !isShuttingDown,
               !modelSwitchIsPending,
-              activeJobID == nil,
-              let id = queuedJobIDs.first else {
+              !isCancelingActiveSpeech,
+              let work = speechQueue.claimNext() else {
             return
         }
-        queuedJobIDs.removeFirst()
-        activeJobID = id
-        persistJobJournal()
         jobTask = Task { [weak self] in
-            await self?.processJob(id)
+            await self?.processJob(work)
         }
+        revision &+= 1
     }
 
-    private func processJob(_ id: UUID) async {
-        guard var pending = pendingJobs[id] else {
-            finishJob(id, state: .failed, errorCode: "job.missing")
-            return
-        }
-
-        if let cleaned = pending.cleanedText {
-            do {
-                try await speak(
-                    id: id,
-                    cleaned: cleaned,
-                    submission: pending.submission
-                )
-            } catch is CancellationError {
-                if !stalledJobIDs.contains(id) {
-                    finishJob(id, state: .canceled)
-                }
-            } catch {
-                await recordJobFailure(id: id, error: error)
-            }
-            return
-        }
-
-        updateJob(id, state: .parsing, progress: 0.02)
-        statusText = "Cleaning text"
-
+    private func processJob(_ work: SpeechQueue.ClaimedJob) async {
+        let id = work.id
+        let pending = work.pending
         do {
-            let payload = try payload(for: pending.submission)
-            let cleaned = try await textCleaner.ingest(payload)
             try Task.checkCancellation()
-            if var job = jobsByID[id] {
-                job.title = cleaned.title
-                jobsByID[id] = job
+            let cleaned: CleanedText
+            if let confirmedText = pending.cleanedText {
+                cleaned = confirmedText
+            } else {
+                statusText = "Cleaning text"
+                updateJob(id, state: .parsing, progress: 0.02)
+                let payload = try payload(for: pending.submission)
+                cleaned = try await textCleaner.ingest(payload)
+                try Task.checkCancellation()
+                guard let disposition = speechQueue.recordCleanedText(cleaned, for: id) else {
+                    return
+                }
+                if disposition == .awaitingConfirmation {
+                    jobTask = nil
+                    statusText = "Long text needs confirmation"
+                    revision &+= 1
+                    startNextJobIfNeeded()
+                    return
+                }
                 revision &+= 1
-            }
-            pending.cleanedText = cleaned
-            pendingJobs[id] = pending
-            persistJobJournal()
-            if cleaned.requiresLongTextConfirmation,
-               !pending.submission.permitsLongText {
-                updateJob(id, state: .awaitingConfirmation, progress: 0.05)
-                activeJobID = nil
-                jobTask = nil
-                statusText = "Long text needs confirmation"
-                persistJobJournal()
-                startNextJobIfNeeded()
-                return
             }
             try await speak(id: id, cleaned: cleaned, submission: pending.submission)
         } catch is CancellationError {
             if !stalledJobIDs.contains(id) {
-                finishJob(id, state: .canceled)
+                finishJob(id, as: .canceled)
             }
         } catch {
             await recordJobFailure(id: id, error: error)
@@ -1586,16 +1545,8 @@ public final class SayItBackendService: SayItService {
     }
 
     private func confirmJob(_ id: UUID) throws {
-        guard jobsByID[id]?.state == .awaitingConfirmation,
-              pendingJobs[id]?.cleanedText != nil else {
-            throw ServiceFailure(
-                code: "job.not_awaiting_confirmation",
-                message: "This job is not waiting for confirmation."
-            )
-        }
-        updateJob(id, state: .queued, progress: 0.05)
-        queuedJobIDs.append(id)
-        persistJobJournal()
+        try speechQueue.confirm(id)
+        revision &+= 1
         startNextJobIfNeeded()
     }
 
@@ -1796,7 +1747,7 @@ public final class SayItBackendService: SayItService {
         try Task.checkCancellation()
         switch terminalState {
         case .finished:
-            finishJob(id, state: .completed)
+            finishJob(id, as: .completed)
         case .failed:
             throw ServiceFailure(
                 code: "playback.failed",
@@ -1919,13 +1870,12 @@ public final class SayItBackendService: SayItService {
     }
 
     private func cancelJob(_ id: UUID) async {
-        if activeJobID == id {
+        if speechQueue.activeJobID == id {
             await cancelActiveJob()
             return
         }
-        queuedJobIDs.removeAll { $0 == id }
-        pendingJobs[id] = nil
-        finishQueuedJob(id, state: .canceled)
+        guard speechQueue.cancelWaitingJob(id) else { return }
+        revision &+= 1
         startNextJobIfNeeded()
     }
 
@@ -1934,7 +1884,7 @@ public final class SayItBackendService: SayItService {
         forModelSwitch: Bool = false,
         stopPlayback: Bool = true
     ) async {
-        guard let id = activeJobID else {
+        guard let id = speechQueue.detachActiveForCancellation() else {
             if stopPlayback {
                 if forModelSwitch {
                     await playback.stopSmoothly(forModelSwitch: true)
@@ -1947,11 +1897,12 @@ public final class SayItBackendService: SayItService {
             }
             statusText = playback.state == .playing ? "Playing" : "Ready to speak"
             revision &+= 1
-            if startNext, !isShuttingDown, !modelSwitchIsPending {
+            if startNext {
                 startNextJobIfNeeded()
             }
             return
         }
+        isCancelingActiveSpeech = true
         let task = jobTask
         let request = activeRequest
         task?.cancel()
@@ -1959,8 +1910,7 @@ public final class SayItBackendService: SayItService {
         stopSynthesisWatchdog(for: id)
         jobTask = nil
         activeRequest = nil
-        activeJobID = nil
-        pendingJobs[id] = nil
+        revision &+= 1
         if stopPlayback {
             await playback.stopSmoothly(forModelSwitch: forModelSwitch)
         }
@@ -1968,69 +1918,38 @@ public final class SayItBackendService: SayItService {
             try? history.markIncomplete(id: request.id, state: .canceled)
             historyRevision &+= 1
         }
-        finishQueuedJob(id, state: .canceled)
         statusText = playback.state == .playing ? "Playing" : "Ready to speak"
-        persistJobJournal()
+        if speechQueue.finishCancellation(id) {
+            revision &+= 1
+        }
         await synthesizer.cancelCurrentRequest()
         await task?.value
-        if startNext, !isShuttingDown, !modelSwitchIsPending {
+        isCancelingActiveSpeech = false
+        if startNext {
             startNextJobIfNeeded()
         }
     }
 
     private func cancelQueuedJobs() {
-        let confirmationJobIDs = pendingJobs.keys.filter {
-            jobsByID[$0]?.state == .awaitingConfirmation
+        if speechQueue.cancelWaitingJobs() {
+            revision &+= 1
         }
-        let canceledIDs = Set(queuedJobIDs).union(confirmationJobIDs)
-        for id in canceledIDs {
-            pendingJobs[id] = nil
-            finishQueuedJob(id, state: .canceled)
-        }
-        queuedJobIDs.removeAll(keepingCapacity: false)
-        persistJobJournal()
     }
 
-    private func finishJob(
-        _ id: UUID,
-        state: SpeechJobState,
-        errorCode: String? = nil,
-        errorMessage: String? = nil
-    ) {
-        guard activeJobID == id else { return }
-        finishQueuedJob(
-            id,
-            state: state,
-            errorCode: errorCode,
-            errorMessage: errorMessage
-        )
-        pendingJobs[id] = nil
+    private func finishJob(_ id: UUID, as outcome: SpeechQueue.TerminalOutcome) {
+        guard speechQueue.finishActive(id, as: outcome) else { return }
         stalledJobIDs.remove(id)
         resumePlaybackCompletion(for: id, with: playback.state)
         stopSynthesisWatchdog(for: id)
-        activeJobID = nil
         activeRequest = nil
         jobTask = nil
-        statusText = errorMessage == nil ? "Ready to speak" : "Needs attention"
-        persistJobJournal()
-        startNextJobIfNeeded()
-    }
-
-    private func finishQueuedJob(
-        _ id: UUID,
-        state: SpeechJobState,
-        errorCode: String? = nil,
-        errorMessage: String? = nil
-    ) {
-        guard var job = jobsByID[id] else { return }
-        job.state = state
-        job.progress = state == .completed ? 1 : job.progress
-        job.finishedAt = .now
-        job.errorCode = errorCode
-        job.errorMessage = errorMessage
-        jobsByID[id] = job
+        if case .failed = outcome {
+            statusText = "Needs attention"
+        } else {
+            statusText = "Ready to speak"
+        }
         revision &+= 1
-        persistJobJournal()
+        startNextJobIfNeeded()
     }
 
     private func updateJob(
@@ -2038,31 +1957,18 @@ public final class SayItBackendService: SayItService {
         state: SpeechJobState,
         progress: Double
     ) {
-        guard var job = jobsByID[id], !job.state.isTerminal else { return }
-        let previousState = job.state
-        let boundedProgress = min(max(progress, 0), 1)
-        guard state != previousState || boundedProgress != job.progress else {
-            return
-        }
-        if job.startedAt == nil, state != .queued {
-            job.startedAt = .now
-        }
-        job.state = state
-        job.progress = boundedProgress
-        jobsByID[id] = job
-        revision &+= 1
-        if state != previousState {
-            persistJobJournal()
+        if speechQueue.updateActive(id, state: state, progress: progress) {
+            revision &+= 1
         }
     }
 
     private func updateActiveJobState(_ state: SpeechJobState) {
-        guard let id = activeJobID else { return }
+        guard let id = speechQueue.activeJobID else { return }
         updateJob(id, state: state, progress: playbackProgress)
     }
 
     private func recordJobFailure(id: UUID, error: Error) async {
-        guard activeJobID == id else { return }
+        guard speechQueue.activeJobID == id else { return }
         playback.stop()
         let errorCode: String
         if let failure = error as? ServiceFailure {
@@ -2094,9 +2000,7 @@ public final class SayItBackendService: SayItService {
         diagnosticsRevision &+= 1
         finishJob(
             id,
-            state: .failed,
-            errorCode: errorCode,
-            errorMessage: error.localizedDescription
+            as: .failed(code: errorCode, message: error.localizedDescription)
         )
     }
 
@@ -2148,7 +2052,7 @@ public final class SayItBackendService: SayItService {
         if state == .finished || state == .failed || state == .idle {
             if let id = playbackCompletionJobID {
                 resumePlaybackCompletion(for: id, with: state)
-            } else if state != .idle, activeJobID == nil {
+            } else if state != .idle, speechQueue.activeJobID == nil {
                 startNextJobIfNeeded()
             }
         }
@@ -2157,7 +2061,7 @@ public final class SayItBackendService: SayItService {
     private func waitForPlaybackCompletion(
         jobID: UUID
     ) async -> PlaybackState {
-        guard !Task.isCancelled, activeJobID == jobID else {
+        guard !Task.isCancelled, speechQueue.activeJobID == jobID else {
             return .idle
         }
         if playback.state == .finished
@@ -2204,14 +2108,14 @@ public final class SayItBackendService: SayItService {
     }
 
     private func synthesisDidStall(_ jobID: UUID) async {
-        guard activeJobID == jobID else { return }
+        guard speechQueue.activeJobID == jobID else { return }
         synthesisWatchdogTask = nil
         synthesisWatchdogJobID = nil
         stalledJobIDs.insert(jobID)
         jobTask?.cancel()
         playback.stop()
         await synthesizer.cancelCurrentRequest()
-        guard activeJobID == jobID else {
+        guard speechQueue.activeJobID == jobID else {
             stalledJobIDs.remove(jobID)
             return
         }
@@ -2228,9 +2132,7 @@ public final class SayItBackendService: SayItService {
         diagnosticsRevision &+= 1
         finishJob(
             jobID,
-            state: .failed,
-            errorCode: "synthesis.stalled",
-            errorMessage: message
+            as: .failed(code: "synthesis.stalled", message: message)
         )
     }
 
@@ -2278,12 +2180,10 @@ public final class SayItBackendService: SayItService {
     }
 
     private func makeSnapshot() -> ServiceSnapshot {
-        var activeJob = activeJobID.flatMap { jobsByID[$0] }
-        if var job = activeJob, playback.state == .playing {
-            job.state = .playing
-            job.progress = playbackProgress
-            activeJob = job
-        }
+        let queue = speechQueue.snapshot(
+            playbackState: playback.state,
+            playbackProgress: playbackProgress
+        )
         let playbackContent = currentPlaybackContent
         return ServiceSnapshot(
             serviceVersion: serviceVersion,
@@ -2291,16 +2191,10 @@ public final class SayItBackendService: SayItService {
             statusText: statusText,
             lastError: errorMessage,
             httpServiceError: httpServiceError,
-            activeJob: activeJob,
-            queuedJobs: queuedJobIDs.compactMap { jobsByID[$0] },
-            confirmationJobs: jobOrder.compactMap { id in
-                guard let job = jobsByID[id],
-                      job.state == .awaitingConfirmation else {
-                    return nil
-                }
-                return job
-            },
-            queueBlock: queueBlockSnapshot,
+            activeJob: queue.activeJob,
+            queuedJobs: queue.runnableJobs,
+            confirmationJobs: queue.confirmationJobs,
+            queueBlock: queue.blocker,
             playback: PlaybackSnapshot(
                 state: playback.state.rawValue,
                 elapsed: playback.elapsed,
@@ -2921,8 +2815,9 @@ public final class SayItBackendService: SayItService {
 
     private func cancelSupersededSpeechForReplay() async {
         cancelQueuedJobs()
-        if activeJobID != nil {
+        if speechQueue.activeJobID != nil {
             await cancelActiveJob(startNext: false, stopPlayback: false)
+            startNextJobIfNeeded()
         }
     }
 
@@ -3211,56 +3106,6 @@ public final class SayItBackendService: SayItService {
         revision &+= 1
     }
 
-    private func trimJobHistory() {
-        guard jobOrder.count > 500 else { return }
-        let removed = jobOrder.dropFirst(500)
-        for id in removed where id != activeJobID {
-            jobsByID[id] = nil
-            pendingJobs[id] = nil
-        }
-        jobOrder = Array(jobOrder.prefix(500))
-    }
-
-    private func restoreJobJournal() {
-        guard let journal = jobJournalStore.load() else { return }
-        jobsByID = Dictionary(
-            uniqueKeysWithValues: journal.jobs.map { ($0.id, $0) }
-        )
-        jobOrder = journal.jobs.map(\.id)
-
-        // A process launch must stay silent. Jobs interrupted by termination are
-        // retained for status/history, but only a fresh user action may start
-        // new speech after the service comes back.
-        for (id, var job) in jobsByID where !job.state.isTerminal {
-            job.state = .canceled
-            job.finishedAt = .now
-            jobsByID[id] = job
-            if job.source != .preview {
-                try? history.markIncomplete(id: id, state: .canceled)
-            }
-        }
-
-        pendingJobs.removeAll(keepingCapacity: false)
-        queuedJobIDs.removeAll(keepingCapacity: false)
-        activeJobID = nil
-        trimJobHistory()
-        persistJobJournal()
-    }
-
-    private func persistJobJournal() {
-        let journal = JobJournal(
-            jobs: jobOrder.compactMap { jobsByID[$0] },
-            pendingJobs: pendingJobs,
-            queuedJobIDs: queuedJobIDs,
-            activeJobID: activeJobID
-        )
-        do {
-            try jobJournalStore.save(journal)
-        } catch {
-            logger.error("Speech job journal could not be saved")
-        }
-    }
-
     private func closestSpeakingPace(to value: Double) -> SpeakingPace {
         SpeakingPace.allCases.min {
             abs($0.rawValue - value) < abs($1.rawValue - value)
@@ -3288,42 +3133,6 @@ public final class SayItBackendService: SayItService {
     private var playbackProgress: Double {
         guard playback.generatedDuration > 0 else { return 0.2 }
         return min(max(playback.elapsed / playback.generatedDuration, 0.2), 0.99)
-    }
-
-    private var queueBlockSnapshot: QueueBlockSnapshot? {
-        guard !queuedJobIDs.isEmpty,
-              let activeJob = activeJobID.flatMap({ jobsByID[$0] }) else {
-            return nil
-        }
-        if playback.state == .paused {
-            return QueueBlockSnapshot(
-                reason: .playbackPaused,
-                jobID: activeJob.id,
-                message: "Playback is paused. Resume, clear, or interrupt it to continue the queue."
-            )
-        }
-        switch activeJob.state {
-        case .paused:
-            return QueueBlockSnapshot(
-                reason: .playbackPaused,
-                jobID: activeJob.id,
-                message: "Playback is paused. Resume, clear, or interrupt it to continue the queue."
-            )
-        case .awaitingConfirmation:
-            return QueueBlockSnapshot(
-                reason: .awaitingConfirmation,
-                jobID: activeJob.id,
-                message: "A speech job is waiting for long-text confirmation."
-            )
-        case .parsing, .preparing, .synthesizing, .buffering:
-            return QueueBlockSnapshot(
-                reason: .synthesisInProgress,
-                jobID: activeJob.id,
-                message: "Another speech job is still being prepared."
-            )
-        default:
-            return nil
-        }
     }
 }
 

@@ -208,6 +208,7 @@
 		613F9D16041818D7F12332C4 /* PCMStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEA1C2C44F90B35FEB68010D /* PCMStoreTests.swift */; };
 		62C279877D1C9CDFE521893A /* VoiceCloneRequirementsSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4704665E76548BC4B54EAAE2 /* VoiceCloneRequirementsSnapshot.swift */; };
 		62F3FD33DADA0A478557C864 /* RetentionPlannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F82A3C306187C92E98BA08E3 /* RetentionPlannerTests.swift */; };
+		636A0DE71CD2238F986B0E2C /* SpeechQueueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8466CC8125F679EC1BABE168 /* SpeechQueueTests.swift */; };
 		64E597F0729C5832060A65D1 /* MLXAudioTTS in Frameworks */ = {isa = PBXBuildFile; productRef = 5EE1786A722735766F45829F /* MLXAudioTTS */; };
 		655F0772A2C3FA320720CA2A /* SayItBackend.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 7E8C6A20E706CC206C44FC28 /* SayItBackend.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		65660AA297D0C8DC90D9D553 /* SayItHTTPServer+Upload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C5C8FD44D6CA11CEA0B6212 /* SayItHTTPServer+Upload.swift */; };
@@ -459,6 +460,7 @@
 		DAD0B8CD692D8177F3F3D345 /* SayItHTTPServer+ModelRoutes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EE5C86653DE1BC1C89CBCA9 /* SayItHTTPServer+ModelRoutes.swift */; };
 		DC09BC8CD78C2EA737B30CB4 /* LongTextConfirmationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DCDEEA486A4B8840D1463C5 /* LongTextConfirmationView.swift */; };
 		DC3537F1F093936D660CC7DB /* RateLimitWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01D5840F137CD49046F6AD9C /* RateLimitWindow.swift */; };
+		DCB54E48AEFEF158E6A15DC8 /* SpeechQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE5D345C593734D5826E270A /* SpeechQueue.swift */; };
 		DD9403AC760E9C7AC4F7B641 /* VoiceSynthesisMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = 305232C320E9BF2C82FCF35C /* VoiceSynthesisMode.swift */; };
 		DDE91548092439266D6EDF7D /* ModelArchiveImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33C679C3BD54B83C5BCE6E2E /* ModelArchiveImporter.swift */; };
 		DE021B6D3B71E4C6A19859E7 /* SayItSkillTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82F6D19637D2F9DF3BEDD30F /* SayItSkillTests.swift */; };
@@ -1095,6 +1097,7 @@
 		82AD71761AE179BEA6A20967 /* VoiceDiscoveryRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceDiscoveryRequest.swift; sourceTree = "<group>"; };
 		82F6D19637D2F9DF3BEDD30F /* SayItSkillTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SayItSkillTests.swift; sourceTree = "<group>"; };
 		83C82CE609088515757BADEB /* DownloadSpeedMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadSpeedMeter.swift; sourceTree = "<group>"; };
+		8466CC8125F679EC1BABE168 /* SpeechQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechQueueTests.swift; sourceTree = "<group>"; };
 		84FFBC6CF75E2C0899B2BA9A /* ModelInstallErrorSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelInstallErrorSnapshot.swift; sourceTree = "<group>"; };
 		85B2409CEE7E510324C9AEDC /* SpeechPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechPreviewView.swift; sourceTree = "<group>"; };
 		85B3DB81C1C87B0895285F71 /* KittenVoiceArchiveConverterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KittenVoiceArchiveConverterTests.swift; sourceTree = "<group>"; };
@@ -1249,6 +1252,7 @@
 		DE3238BA973C01646E22A935 /* PlaybackSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackSnapshot.swift; sourceTree = "<group>"; };
 		DE3DE2FFBD6C986ADC44745A /* PasteboardPayloadReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasteboardPayloadReader.swift; sourceTree = "<group>"; };
 		DE475C05CB98A5B79F93A9F1 /* SelectionXPCSmokeTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelectionXPCSmokeTest.swift; sourceTree = "<group>"; };
+		DE5D345C593734D5826E270A /* SpeechQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechQueue.swift; sourceTree = "<group>"; };
 		DEDA49E993FE01497009CDAB /* ModelInstallationState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelInstallationState.swift; sourceTree = "<group>"; };
 		DF1AFC6EE2B82BB5175239C0 /* HuggingFaceSibling.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HuggingFaceSibling.swift; sourceTree = "<group>"; };
 		DF89D0850C4A3A612A71C738 /* SpeechTitleGeneratorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechTitleGeneratorTests.swift; sourceTree = "<group>"; };
@@ -1807,6 +1811,7 @@
 				2E46EB83C78D6FE379603B90 /* SayItBackendService.swift */,
 				42453BD4A1521C07FC437B41 /* ServiceEventHub.swift */,
 				0BE5C34234C6C62438D71E5A /* SpeechJobSource+TriggerSource.swift */,
+				DE5D345C593734D5826E270A /* SpeechQueue.swift */,
 				596089B80C6E8ADDB5A0446F /* SpokenTranscriptState.swift */,
 			);
 			path = Service;
@@ -2349,6 +2354,7 @@
 				D646A1852146FB164A7984F5 /* PlaybackControllerTestSupport.swift */,
 				C24BB3FA53E080276A116642 /* ServiceEventHubTests.swift */,
 				C66497ED594E15E3EF2CF5FD /* SpeechQueuePolicyTests.swift */,
+				8466CC8125F679EC1BABE168 /* SpeechQueueTests.swift */,
 				DC8FE48DDB4640E0887AC670 /* SynthesisActorTests.swift */,
 				6961C5EE17A56BFDE21533B0 /* SynthesisActorPortTests.swift */,
 				B505607356F24F8C8D3CC6E0 /* SynthesisEngineTests.swift */,
@@ -2998,6 +3004,7 @@
 				FCCC10F5D9C4F8CFED7E15FD /* ServiceEventHub.swift in Sources */,
 				05F4361DDBD00ADEC9FA4D25 /* SpeechItem.swift in Sources */,
 				BF93DE1D2B25E06EC0FA2815 /* SpeechJobSource+TriggerSource.swift in Sources */,
+				DCB54E48AEFEF158E6A15DC8 /* SpeechQueue.swift in Sources */,
 				D5E72E7BE8C1BD3297BD7A5B /* SpokenTranscriptState.swift in Sources */,
 				4F4C80F9B704A34D4DE00AEB /* String+Padding.swift in Sources */,
 				E70CB86990DB91139F05A377 /* SupportedModelTypes.swift in Sources */,
@@ -3435,6 +3442,7 @@
 				446F8CD77D7660607A0084FB /* PlaybackControllerTests.swift in Sources */,
 				168A63FEEDC7C157E117CB1C /* ServiceEventHubTests.swift in Sources */,
 				F88A3CF15CA4053F7D587898 /* SpeechQueuePolicyTests.swift in Sources */,
+				636A0DE71CD2238F986B0E2C /* SpeechQueueTests.swift in Sources */,
 				BD7E756DBD67FF169CDD68C2 /* SynthesisActorTests.swift in Sources */,
 				2E0416649B84DAF815F26528 /* SynthesisActorPortTests.swift in Sources */,
 				29F64613F146480D896D0042 /* SynthesisEngineTests.swift in Sources */,
