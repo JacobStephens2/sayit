@@ -1537,7 +1537,7 @@ public final class SayItBackendService: SayItService {
             try await speak(id: id, cleaned: cleaned, submission: pending.submission)
         } catch is CancellationError {
             if !stalledJobIDs.contains(id) {
-                finishJob(id, state: .canceled)
+                finishJob(id, as: .canceled)
             }
         } catch {
             await recordJobFailure(id: id, error: error)
@@ -1747,7 +1747,7 @@ public final class SayItBackendService: SayItService {
         try Task.checkCancellation()
         switch terminalState {
         case .finished:
-            finishJob(id, state: .completed)
+            finishJob(id, as: .completed)
         case .failed:
             throw ServiceFailure(
                 code: "playback.failed",
@@ -1936,24 +1936,18 @@ public final class SayItBackendService: SayItService {
         }
     }
 
-    private func finishJob(
-        _ id: UUID,
-        state: SpeechJobState,
-        errorCode: String? = nil,
-        errorMessage: String? = nil
-    ) {
-        guard speechQueue.finishActive(
-            id,
-            state: state,
-            errorCode: errorCode,
-            errorMessage: errorMessage
-        ) else { return }
+    private func finishJob(_ id: UUID, as outcome: SpeechQueue.TerminalOutcome) {
+        guard speechQueue.finishActive(id, as: outcome) else { return }
         stalledJobIDs.remove(id)
         resumePlaybackCompletion(for: id, with: playback.state)
         stopSynthesisWatchdog(for: id)
         activeRequest = nil
         jobTask = nil
-        statusText = errorMessage == nil ? "Ready to speak" : "Needs attention"
+        if case .failed = outcome {
+            statusText = "Needs attention"
+        } else {
+            statusText = "Ready to speak"
+        }
         revision &+= 1
         startNextJobIfNeeded()
     }
@@ -2006,9 +2000,7 @@ public final class SayItBackendService: SayItService {
         diagnosticsRevision &+= 1
         finishJob(
             id,
-            state: .failed,
-            errorCode: errorCode,
-            errorMessage: error.localizedDescription
+            as: .failed(code: errorCode, message: error.localizedDescription)
         )
     }
 
@@ -2140,9 +2132,7 @@ public final class SayItBackendService: SayItService {
         diagnosticsRevision &+= 1
         finishJob(
             jobID,
-            state: .failed,
-            errorCode: "synthesis.stalled",
-            errorMessage: message
+            as: .failed(code: "synthesis.stalled", message: message)
         )
     }
 

@@ -56,16 +56,16 @@ struct SpeechQueueTests {
         #expect(projection.confirmationJobs.map(\.id) == [confirmation.id])
 
         try queue.confirm(confirmation.id)
-        #expect(queue.finishActive(active.id, state: .completed))
+        #expect(queue.finishActive(active.id, as: .completed))
         let oldWork = try #require(queue.claimNext())
         #expect(oldWork.id == queued.id)
         #expect(oldWork.pending.submission.text == "Old queued text")
-        #expect(queue.finishActive(queued.id, state: .completed))
+        #expect(queue.finishActive(queued.id, as: .completed))
 
         let confirmedWork = try #require(queue.claimNext())
         #expect(confirmedWork.id == confirmation.id)
         #expect(confirmedWork.pending.cleanedText == cleaned)
-        #expect(queue.finishActive(confirmation.id, state: .completed))
+        #expect(queue.finishActive(confirmation.id, as: .completed))
         #expect(queue.claimNext() == nil)
         #expect(queue.jobs.map(\.id) == Array(canceledIDs.dropFirst(2).reversed()))
     }
@@ -96,11 +96,11 @@ struct SpeechQueueTests {
         #expect(snapshot.runnableJobs.map(\.id) == [interrupt.id, first.id, second.id])
         #expect(snapshot.confirmationJobs.map(\.id) == [parked.id])
         #expect(queue.claimNext()?.id == interrupt.id)
-        #expect(queue.finishActive(interrupt.id, state: .completed))
+        #expect(queue.finishActive(interrupt.id, as: .completed))
 
         let replacement = submit("Replace all", to: queue, policy: .replaceAll)
         #expect(queue.claimNext()?.id == replacement.id)
-        #expect(queue.finishActive(replacement.id, state: .completed))
+        #expect(queue.finishActive(replacement.id, as: .completed))
         #expect(queue.claimNext() == nil)
         #expect(queue.snapshot(playbackState: .idle, playbackProgress: 0).confirmationJobs.isEmpty)
         #expect(queue.jobs.map(\.state) == [.completed, .completed, .canceled, .canceled, .canceled])
@@ -124,20 +124,21 @@ struct SpeechQueueTests {
         let next = submit("Next speech", to: queue)
         #expect(queue.claimNext()?.id == next.id)
         #expect(!queue.updateActive(active.id, state: .paused, progress: 0.5))
-        #expect(!queue.finishActive(active.id, state: .completed))
+        #expect(!queue.finishActive(active.id, as: .completed))
         #expect(!queue.cancelWaitingJob(active.id))
         #expect(!queue.finishCancellation(next.id))
         #expect(queue.finishCancellation(active.id))
         #expect(!queue.finishCancellation(active.id))
         #expect(queue.activeJobID == next.id)
 
-        #expect(queue.finishActive(next.id, state: .failed, errorCode: "synthesis.failed"))
+        #expect(queue.finishActive(next.id, as: .failed(code: "synthesis.failed", message: "Failed")))
         let terminal = try #require(queue.jobs.first)
         #expect(!queue.cancelWaitingJob(next.id))
         #expect(!queue.cancelWaitingJob(UUID()))
         #expect(queue.jobs.map(\.state) == [.failed, .canceled])
         #expect(queue.jobs.first?.finishedAt == terminal.finishedAt)
         #expect(queue.jobs.first?.errorCode == "synthesis.failed")
+        #expect(queue.jobs.first?.errorMessage == "Failed")
         #expect(queue.jobs.last?.progress == 0.4)
         #expect(queue.jobs.last?.finishedAt != nil)
     }
@@ -167,11 +168,9 @@ struct SpeechQueueTests {
         let fixture = try TemporaryBackendFixture()
         defer { fixture.remove() }
         let directory = fixture.directories.applicationSupport
-        try Data(legacyJournal.utf8).write(to: directory.appending(path: "Speech Jobs.json"))
+        try LegacySpeechJobJournalFixture.write(to: directory)
         let store = JobJournalStore(directory: directory)
-        let ids = try (1...5).map { number in
-            try #require(UUID(uuidString: "00000000-0000-0000-0000-00000000000\(number)"))
-        }
+        let ids = try LegacySpeechJobJournalFixture.orderedIDs()
         var interrupted: [UUID] = []
         let queue = SpeechQueue(journalStore: store) { interrupted = $0 }
 
@@ -233,7 +232,7 @@ struct SpeechQueueTests {
 
         let job = submit("Speak without a writable journal", to: queue)
         #expect(queue.claimNext()?.id == job.id)
-        #expect(queue.finishActive(job.id, state: .completed))
+        #expect(queue.finishActive(job.id, as: .completed))
         #expect(queue.jobs.first?.state == .completed)
         #expect(store.load() == nil)
     }
@@ -245,8 +244,20 @@ struct SpeechQueueTests {
     ) -> SpeechJob {
         queue.submit(SpeechSubmission(text: text, source: .frontend, queuePolicy: policy), title: text)
     }
+}
 
-    private let legacyJournal = """
+enum LegacySpeechJobJournalFixture {
+    static func orderedIDs() throws -> [UUID] {
+        try (1...5).map { number in
+            try #require(UUID(uuidString: "00000000-0000-0000-0000-00000000000\(number)"))
+        }
+    }
+
+    static func write(to directory: URL) throws {
+        try Data(journal.utf8).write(to: directory.appending(path: "Speech Jobs.json"))
+    }
+
+    private static let journal = """
     {
       "jobs": [
         {"id":"00000000-0000-0000-0000-000000000001","source":"frontend","title":"Complete",

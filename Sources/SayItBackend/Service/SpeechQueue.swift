@@ -15,6 +15,12 @@ final class SpeechQueue {
         case awaitingConfirmation
     }
 
+    enum TerminalOutcome {
+        case completed
+        case canceled
+        case failed(code: String, message: String)
+    }
+
     struct Snapshot {
         let activeJob: SpeechJob?
         let runnableJobs: [SpeechJob]
@@ -135,17 +141,12 @@ final class SpeechQueue {
         return true
     }
 
-    func finishActive(
-        _ id: UUID,
-        state: SpeechJobState,
-        errorCode: String? = nil,
-        errorMessage: String? = nil
-    ) -> Bool {
-        guard claimedID == id, state.isTerminal, let record = records[id] else {
+    func finishActive(_ id: UUID, as outcome: TerminalOutcome) -> Bool {
+        guard claimedID == id, let record = records[id] else {
             return false
         }
         claimedID = nil
-        finish(record, state: state, errorCode: errorCode, errorMessage: errorMessage)
+        finish(record, as: outcome)
         pruneTerminalHistory()
         checkpoint()
         return true
@@ -164,7 +165,7 @@ final class SpeechQueue {
         guard cancelingIDs.remove(id) != nil, let record = records[id] else {
             return false
         }
-        finish(record, state: .canceled)
+        finish(record, as: .canceled)
         pruneTerminalHistory()
         checkpoint()
         return true
@@ -175,7 +176,7 @@ final class SpeechQueue {
             return false
         }
         runnableIDs.removeAll { $0 == id }
-        finish(record, state: .canceled)
+        finish(record, as: .canceled)
         pruneTerminalHistory()
         checkpoint()
         return true
@@ -235,18 +236,20 @@ final class SpeechQueue {
         }
     }
 
-    private func finish(
-        _ record: Record,
-        state: SpeechJobState,
-        errorCode: String? = nil,
-        errorMessage: String? = nil
-    ) {
+    private func finish(_ record: Record, as outcome: TerminalOutcome) {
         var job = record.job
-        job.state = state
-        job.progress = state == .completed ? 1 : job.progress
+        switch outcome {
+        case .completed:
+            job.state = .completed
+            job.progress = 1
+        case .canceled:
+            job.state = .canceled
+        case .failed(let code, let message):
+            job.state = .failed
+            job.errorCode = code
+            job.errorMessage = message
+        }
         job.finishedAt = .now
-        job.errorCode = errorCode
-        job.errorMessage = errorMessage
         records[job.id] = Record(job: job, pending: nil)
     }
 
@@ -254,7 +257,7 @@ final class SpeechQueue {
         var changed = false
         for id in submissionOrder where id != claimedID {
             guard let record = records[id], record.pending != nil else { continue }
-            finish(record, state: .canceled)
+            finish(record, as: .canceled)
             changed = true
         }
         runnableIDs.removeAll()

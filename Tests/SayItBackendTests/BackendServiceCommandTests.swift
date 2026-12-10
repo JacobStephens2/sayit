@@ -1129,7 +1129,9 @@ struct BackendServiceCommandTests {
                     job.id,
                     service: fixture.service
                 )
-                #expect(isAccepted(await fixture.service.handle(.init(command: .cancelJob(job.id)))))
+                #expect(
+                    isAccepted(await fixture.service.handle(.init(command: .cancelJob(job.id))))
+                )
                 let jobs = try jobList(
                     await fixture.service.handle(.init(command: .jobs))
                 )
@@ -1193,7 +1195,9 @@ struct BackendServiceCommandTests {
         )
 
         let unknown = UUID()
-        #expect(isAccepted(await fixture.service.handle(.init(command: .cancelJob(unknown)))))
+        #expect(
+            isAccepted(await fixture.service.handle(.init(command: .cancelJob(unknown))))
+        )
         #expect(
             try failure(
                 await fixture.service.handle(
@@ -1272,8 +1276,11 @@ struct BackendServiceCommandTests {
         _ = await fixture.service.handle(.init(command: .clear))
     }
 
-    @Test("Paused playback reports its blocker and interrupt starts new speech")
-    func pausedPlaybackCanBeInterruptedWithoutStrandingTheQueue() async throws {
+    @Test(
+        "Paused playback reports its blocker and supports interrupt and replace-all",
+        arguments: [QueuePolicy.interruptCurrent, .replaceAll]
+    )
+    func pausedPlaybackRespectsQueuePolicy(_ policy: QueuePolicy) async throws {
         let fixture = try ServiceFixture(synthesizesAudio: true)
         defer { fixture.remove() }
         try fixture.seedInstallation(modelID: fixture.seedModelID)
@@ -1321,7 +1328,7 @@ struct BackendServiceCommandTests {
                         SpeechSubmission(
                             text: "Speak now.",
                             source: .commandLine,
-                            queuePolicy: .interruptCurrent
+                            queuePolicy: policy
                         )
                     )
                 )
@@ -1334,14 +1341,75 @@ struct BackendServiceCommandTests {
             await fixture.service.handle(.init(command: .jobs))
         )
 
-        #expect(replaced.queuedJobs.map(\.id) == [queued.id])
+        let keepsQueuedSpeech = policy == .interruptCurrent
+        #expect(replaced.queuedJobs.map(\.id) == (keepsQueuedSpeech ? [queued.id] : []))
         #expect(jobs.first(where: { $0.id == pausedJob.id })?.state == .canceled)
-        #expect(jobs.first(where: { $0.id == queued.id })?.state == .queued)
+        #expect(
+            jobs.first(where: { $0.id == queued.id })?.state
+                == (keepsQueuedSpeech ? .queued : .canceled)
+        )
         _ = await fixture.service.handle(.init(command: .clear))
-        _ = try await waitForServiceSnapshot(fixture.service) {
-            $0.activeJob?.id == queued.id
+        if keepsQueuedSpeech {
+            _ = try await waitForServiceSnapshot(fixture.service) {
+                $0.activeJob?.id == queued.id
+            }
+            _ = await fixture.service.handle(.init(command: .clear))
         }
-        _ = await fixture.service.handle(.init(command: .clear))
+    }
+
+    @Test("Legacy journal restart stays silent and cancels interrupted history")
+    func legacyJournalRestartReconcilesInterruptedHistory() async throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        try LegacySpeechJobJournalFixture.write(to: fixture.directories.applicationSupport)
+        let ids = try LegacySpeechJobJournalFixture.orderedIDs()
+        let catalog = try ModelCatalogLoader().bundledCatalog()
+        let model = try #require(catalog.models.first)
+        let historyStore = try HistoryStore(directories: fixture.directories)
+        let cleaned = CleanedText(
+            text: "Interrupted speech",
+            title: "Interrupted speech",
+            detectedLanguage: "en",
+            cleanupSummary: CleanupSummary(sourceFormat: "plainText"),
+            requiresLongTextConfirmation: false
+        )
+        let interrupted: [(UUID, TriggerSource)] = [(ids[1], .http), (ids[2], .preview)]
+        for (id, source) in interrupted {
+            try historyStore.begin(SpeechRequest(
+                id: id,
+                cleanedText: cleaned,
+                model: model,
+                voice: model.defaultVoice,
+                language: "en",
+                source: source
+            ))
+        }
+
+        let playbackFixture = PlaybackControllerFixture()
+        let synthesizer = DeterministicSynthesizer()
+        let service = try SayItBackendService(
+            directories: fixture.directories,
+            playback: playbackFixture.controller,
+            synthesizer: synthesizer,
+            catalogOverride: catalog
+        )
+        await service.start()
+
+        let restored = try snapshot(await service.handle(.init(command: .snapshot)))
+        #expect(restored.playback.state == PlaybackState.idle.rawValue)
+        #expect(restored.activeJob == nil)
+        #expect(restored.queuedJobs.isEmpty)
+        #expect(restored.confirmationJobs.isEmpty)
+        #expect(await synthesizer.requestedModelIDs.isEmpty)
+
+        let jobs = try jobList(await service.handle(.init(command: .jobs)))
+        #expect(jobs.map(\.id) == ids)
+        #expect(jobs.map(\.state) == [.completed, .canceled, .canceled, .canceled, .failed])
+
+        let items = try history(await service.handle(.init(command: .history)))
+        #expect(items.first { $0.id == ids[1] }?.state == SpeechItemState.canceled.rawValue)
+        #expect(items.first { $0.id == ids[2] }?.state == SpeechItemState.generating.rawValue)
+        await service.shutdown()
     }
 
     @Test("History replay replaces active and queued speech")
