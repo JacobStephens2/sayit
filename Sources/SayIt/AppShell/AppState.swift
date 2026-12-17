@@ -410,11 +410,6 @@ final class AppState {
         }
         guard !modelInstallIsBusy else { return }
 
-        modelInstallError = nil
-        if let downloadProgress,
-           [.paused, .failed].contains(downloadProgress.state) {
-            self.downloadProgress = nil
-        }
         modelIDToSelectAfterInstallation =
             selectAfterInstallation ? id : nil
         requestedModelInstallID = id
@@ -425,6 +420,7 @@ final class AppState {
             do {
                 let response = try await send(.installModel(id.rawValue))
                 try requireSuccess(response)
+                try await reloadServiceSnapshot()
                 guard generation == modelInstallRequestGeneration else {
                     return
                 }
@@ -435,22 +431,8 @@ final class AppState {
                 guard generation == modelInstallRequestGeneration else {
                     return
                 }
-                modelIDToSelectAfterInstallation = nil
                 requestedModelInstallID = nil
                 modelInstallRequestTask = nil
-                let totalBytes = models.first(where: { $0.id == id })
-                    .map { downloadByteCount(for: $0) } ?? 0
-                downloadProgress = ModelDownloadProgress(
-                    modelID: id,
-                    state: .failed,
-                    completedBytes: 0,
-                    totalBytes: totalBytes,
-                    bytesPerSecond: 0
-                )
-                modelInstallError = (
-                    modelID: id,
-                    message: error.localizedDescription
-                )
                 presentError(error.localizedDescription)
             }
         }
@@ -472,15 +454,6 @@ final class AppState {
         modelIDToSelectAfterInstallation = nil
         requestedModelInstallID = nil
         isCancelingModelInstall = true
-        if let progress = downloadProgress {
-            downloadProgress = ModelDownloadProgress(
-                modelID: progress.modelID,
-                state: .canceling,
-                completedBytes: progress.completedBytes,
-                totalBytes: progress.totalBytes,
-                bytesPerSecond: 0
-            )
-        }
         Task { [weak self] in
             await installRequestTask?.value
             guard let self else { return }
@@ -492,20 +465,6 @@ final class AppState {
             } catch is CancellationError {
                 return
             } catch {
-                if let progress = downloadProgress,
-                   progress.state == .canceling {
-                    downloadProgress = ModelDownloadProgress(
-                        modelID: progress.modelID,
-                        state: .failed,
-                        completedBytes: progress.completedBytes,
-                        totalBytes: progress.totalBytes,
-                        bytesPerSecond: 0
-                    )
-                    modelInstallError = (
-                        modelID: progress.modelID,
-                        message: error.localizedDescription
-                    )
-                }
                 presentError(error.localizedDescription)
             }
         }
@@ -1242,11 +1201,6 @@ final class AppState {
            installedModelIDs.contains(requestedModelInstallID) {
             self.requestedModelInstallID = nil
         }
-        if let modelIDToSelectAfterInstallation,
-           installedModelIDs.contains(modelIDToSelectAfterInstallation) {
-            self.modelIDToSelectAfterInstallation = nil
-            requestModelSelection(modelIDToSelectAfterInstallation)
-        }
         playback.apply(snapshot.playback)
         applyDownload(snapshot.download)
         let nextModelInstallError = snapshot.modelInstallError.map {
@@ -1259,6 +1213,11 @@ final class AppState {
         if let modelInstallError,
            modelIDToSelectAfterInstallation == modelInstallError.modelID {
             modelIDToSelectAfterInstallation = nil
+        }
+        if let modelID = modelIDToSelectAfterInstallation,
+           installedModelIDs.contains(modelID) {
+            modelIDToSelectAfterInstallation = nil
+            requestModelSelection(modelID)
         }
 
         if backendSettings != snapshot.settings {
