@@ -57,7 +57,7 @@ struct ModelInstallationSessionTests {
 
         try await fixture.session.install(fixture.model.id)
         try await waitForEntries(fixture.gate, count: 1)
-        let stale = try #require(fixture.session.fileProgressInlet)
+        let stale = try #require(fixture.session.fileProgressHandler)
         await fixture.gate.release()
         try await waitForPublication(fixture.session) { publication in
             publication.download == nil
@@ -99,7 +99,7 @@ struct ModelInstallationSessionTests {
 
         try await fixture.session.install(fixture.model.id)
         try await waitForEntries(fixture.gate, count: 1)
-        fixture.session.fileProgressInlet?(
+        fixture.session.fileProgressHandler?(
             ModelDownloadProgress(
                 modelID: fixture.model.id,
                 state: .downloading,
@@ -198,6 +198,74 @@ struct ModelInstallationSessionTests {
         #expect(fixture.session.publication == before)
         #expect(fixture.session.publication.download == nil)
     }
+
+    @Test("Cancel during the stamp hop pauses and does not publish the model")
+    func cancelDuringStampDoesNotPublishInstalled() async throws {
+        let fixture = try InstallationFixture()
+        defer { fixture.remove() }
+        let sessionBox = SessionBox()
+        let session = ModelInstallationSession(
+            modelManager: fixture.modelManager,
+            prepareTextProcessor: { _ in
+                Task { @MainActor in
+                    sessionBox.session?.cancel()
+                }
+            },
+            diagnostics: fixture.diagnostics
+        )
+        sessionBox.session = session
+        await session.loadInstalledModels()
+        try await session.install(fixture.model.id)
+        try await waitForPublication(session) { publication in
+            publication.statusText == "Ready to speak"
+                || publication.statusText == "Download paused"
+        }
+        #expect(session.publication.download?.state == .paused)
+        #expect(
+            session.publication.installedModelIDs.contains(fixture.model.id)
+                == false
+        )
+    }
+
+    @Test("Cancel during the failure diagnostic does not stick on canceling")
+    func cancelDuringFailureDiagnosticReachesTerminalRow() async throws {
+        let fixture = try InstallationFixture()
+        defer { fixture.remove() }
+        let sessionBox = SessionBox()
+        let session = ModelInstallationSession(
+            modelManager: fixture.modelManager,
+            prepareTextProcessor: { _ in
+                Task { @MainActor in
+                    sessionBox.session?.cancel()
+                }
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: 13,
+                    userInfo: [NSLocalizedDescriptionKey: "Permission denied"]
+                )
+            },
+            diagnostics: fixture.diagnostics
+        )
+        sessionBox.session = session
+        await session.loadInstalledModels()
+        try await session.install(fixture.model.id)
+        try await waitForPublication(session) { publication in
+            publication.statusText == "Model download failed"
+                || publication.statusText == "Download paused"
+        }
+        #expect(
+            session.publication.download?.state == .paused
+                || session.publication.download?.state == .failed
+        )
+        session.cancel()
+        #expect(session.publication.download == nil)
+        #expect(session.publication.installError == nil)
+    }
+}
+
+@MainActor
+private final class SessionBox {
+    var session: ModelInstallationSession?
 }
 
 @MainActor

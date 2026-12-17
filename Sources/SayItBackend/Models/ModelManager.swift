@@ -814,6 +814,7 @@ actor ModelManager: ModelManaging {
     }
 
     func markDependenciesVerified(_ id: ModelID) throws {
+        try Task.checkCancellation()
         guard let model = modelList.first(where: { $0.id == id }),
               let installation = rawInstallation(for: model) else {
             throw ModelManagerError.incompleteSnapshot

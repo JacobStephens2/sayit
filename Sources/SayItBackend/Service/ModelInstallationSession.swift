@@ -22,7 +22,7 @@ final class ModelInstallationSession {
         var clearServiceError = false
     }
 
-    typealias FileProgressInlet = @MainActor (ModelDownloadProgress) -> Void
+    typealias FileProgressHandler = @MainActor (ModelDownloadProgress) -> Void
 
     private let modelManager: ModelManager
     private let prepareTextProcessor: (ModelDescriptor) async throws -> Void
@@ -44,10 +44,10 @@ final class ModelInstallationSession {
         installedModelIDs: [],
         statusText: nil
     )
-    /// Inlet for the acquisition that most recently published progress.
-    /// A retained earlier inlet can still deliver a report; that report must
-    /// not overwrite a newer acquisition.
-    private(set) var fileProgressInlet: FileProgressInlet?
+    /// Handler for the acquisition that most recently published progress.
+    /// A retained earlier handler can still deliver a report; that report
+    /// must not overwrite a newer acquisition.
+    private(set) var fileProgressHandler: FileProgressHandler?
     var onChange: ((Change) -> Void)?
 
     init(
@@ -63,12 +63,6 @@ final class ModelInstallationSession {
     func loadInstalledModels() async {
         let ids = await modelManager.installedModelIDs()
         publication.installedModelIDs = publishedInstalledIDs(ids)
-    }
-
-    func reloadInstalledModels() async {
-        let ids = await modelManager.installedModelIDs()
-        publication.installedModelIDs = publishedInstalledIDs(ids)
-        publish(Change())
     }
 
     func install(_ id: ModelID) async throws {
@@ -201,7 +195,7 @@ final class ModelInstallationSession {
             totalBytes: model.downloadByteCount,
             bytesPerSecond: 0
         )
-        fileProgressInlet = { [weak self] progress in
+        fileProgressHandler = { [weak self] progress in
             self?.applyFileProgress(progress, generation: generation)
         }
         publish(
@@ -223,11 +217,16 @@ final class ModelInstallationSession {
             return
         }
         do {
-            try await modelManager.install(model.id) { [weak self] progress in
-                await self?.applyFileProgress(progress, generation: generation)
+            let reportProgress = fileProgressHandler
+            try await modelManager.install(model.id) { progress in
+                await reportProgress?(progress)
             }
             try Task.checkCancellation()
-            try await finishTail(model, generation: generation)
+            try await finishTail(
+                model,
+                generation: generation,
+                refreshCatalog: true
+            )
         } catch is CancellationError {
             await finishCanceled(model.id, generation: generation)
         } catch {
@@ -260,7 +259,11 @@ final class ModelInstallationSession {
         do {
             try await modelManager.importLocalModel(model, from: source)
             try Task.checkCancellation()
-            try await finishTail(model, generation: generation)
+            try await finishTail(
+                model,
+                generation: generation,
+                refreshCatalog: false
+            )
         } catch is CancellationError {
             await finishCanceled(model.id, generation: generation)
             throw CancellationError()
@@ -272,7 +275,8 @@ final class ModelInstallationSession {
 
     private func finishTail(
         _ model: ModelDescriptor,
-        generation: UInt64
+        generation: UInt64,
+        refreshCatalog: Bool
     ) async throws {
         guard activeGeneration == generation else { return }
         let current = publication.download
@@ -289,12 +293,14 @@ final class ModelInstallationSession {
 
         try Task.checkCancellation()
         try await prepareTextProcessor(model)
-        try Task.checkCancellation()
+        try ensureStillCurrent(generation)
         try await modelManager.markDependenciesVerified(model.id)
+        // The stamp hop can overlap cancel. Do not publish if cancel won.
+        try ensureStillCurrent(generation)
         tailStamped = true
 
         let ids = await modelManager.installedModelIDs()
-        guard activeGeneration == generation else { return }
+        try ensureStillCurrent(generation)
         inFlightModelID = nil
         publication.installedModelIDs = ids
         publication.download = nil
@@ -303,9 +309,17 @@ final class ModelInstallationSession {
         publish(
             Change(
                 statusText: "Ready to speak",
-                refreshModelCatalog: true
+                refreshModelCatalog: refreshCatalog
             )
         )
+    }
+
+    private func ensureStillCurrent(_ generation: UInt64) throws {
+        guard activeGeneration == generation,
+              cancelingGeneration != generation,
+              !Task.isCancelled else {
+            throw CancellationError()
+        }
     }
 
     private func finishCanceled(_ id: ModelID, generation: UInt64) async {
@@ -329,17 +343,6 @@ final class ModelInstallationSession {
     ) async {
         guard activeGeneration == generation else { return }
         let current = publication.download
-        publication.download = ModelDownloadProgress(
-            modelID: modelID,
-            state: .failed,
-            completedBytes: current?.completedBytes ?? 0,
-            totalBytes: current?.totalBytes ?? 0,
-            bytesPerSecond: 0
-        )
-        publication.installError = ModelInstallErrorSnapshot(
-            modelID: modelID.rawValue,
-            message: error.localizedDescription
-        )
         let systemError = error as NSError
         // Never export descriptions, userInfo, URLs, or arbitrary domains.
         let diagnosticDomain: String? = switch systemError.domain {
@@ -357,6 +360,20 @@ final class ModelInstallationSession {
                 errorDomain: diagnosticDomain,
                 errorCode: diagnosticCode
             )
+        )
+        // Cancel can overwrite the row while the diagnostic is recorded.
+        // Put the failed row back after that hop so it cannot stick on canceling.
+        guard activeGeneration == generation else { return }
+        publication.download = ModelDownloadProgress(
+            modelID: modelID,
+            state: .failed,
+            completedBytes: current?.completedBytes ?? 0,
+            totalBytes: current?.totalBytes ?? 0,
+            bytesPerSecond: 0
+        )
+        publication.installError = ModelInstallErrorSnapshot(
+            modelID: modelID.rawValue,
+            message: error.localizedDescription
         )
         abandon(generation)
         publish(
