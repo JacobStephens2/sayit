@@ -16,6 +16,7 @@ public final class SayItBackendService: SayItService {
     private let voiceAudioArchive: AudioArchive
     private let voiceProfiles: VoiceProfileStore
     private let diagnostics: DiagnosticRecorder
+    private let installation: ModelInstallationSession
     private let huggingFaceTokenStore: KeychainTokenStore
     private let apiTokenStore = APITokenStore()
     private let apiTokenRevocationRegistry = APITokenRevocationRegistry()
@@ -28,12 +29,15 @@ public final class SayItBackendService: SayItService {
     )
 
     private var models: [ModelDescriptor]
-    private var installedModelIDs: Set<ModelID> = []
-    private var downloadProgress: ModelDownloadProgress?
-    private var downloadTask: Task<Void, Never>?
-    private var downloadSequence: UInt64 = 0
-    private var cancelingDownloadSequence: UInt64?
-    private var modelInstallError: ModelInstallErrorSnapshot?
+    private var installedModelIDs: Set<ModelID> {
+        installation.publication.installedModelIDs
+    }
+    private var downloadProgress: ModelDownloadProgress? {
+        installation.publication.download
+    }
+    private var modelInstallError: ModelInstallErrorSnapshot? {
+        installation.publication.installError
+    }
     private var jobTask: Task<Void, Never>?
     private var modelTransitionTask: Task<Void, Error>?
     private var modelTransitionSequence: UInt64 = 0
@@ -190,9 +194,20 @@ public final class SayItBackendService: SayItService {
         self.synthesizer = resolvedSynthesizer
         audioArchive = AudioArchive(directory: directories.historyAudio)
         voiceAudioArchive = AudioArchive(directory: directories.voiceDrafts)
-        diagnostics = DiagnosticRecorder(
+        let diagnosticRecorder = DiagnosticRecorder(
             fileURL: directories.diagnostics.appending(path: "events.jsonl")
         )
+        diagnostics = diagnosticRecorder
+        installation = ModelInstallationSession(
+            modelManager: manager,
+            prepareTextProcessor: { model in
+                try await resolvedSynthesizer.prepareDependencies(for: model)
+            },
+            diagnostics: diagnosticRecorder
+        )
+        installation.onChange = { [weak self] change in
+            self?.applyInstallationChange(change)
+        }
 
         applyPlaybackSettings(settingsStore.value)
         let initialSettings = settingsStore.value
@@ -213,7 +228,7 @@ public final class SayItBackendService: SayItService {
     }
 
     public func start() async {
-        installedModelIDs = await modelManager.installedModelIDs()
+        await installation.loadInstalledModels()
         models = await modelManager.models()
         if !installedModelIDs.contains(ModelID(settingsStore.value.activeModelID)),
            let first = models.first(where: {
@@ -255,14 +270,10 @@ public final class SayItBackendService: SayItService {
         isShuttingDown = true
         statusText = "Stopping service"
         revision &+= 1
+        await installation.shutdown()
 
         let transitionTask = modelTransitionTask
-        let installTask = downloadTask
         transitionTask?.cancel()
-        installTask?.cancel()
-        if let modelID = downloadProgress?.modelID {
-            await modelManager.cancelInstall(modelID)
-        }
 
         cancelQueuedJobs()
         await cancelActiveJob(startNext: false)
@@ -270,13 +281,11 @@ public final class SayItBackendService: SayItService {
         synthesisWatchdogTask = nil
         synthesisWatchdogJobID = nil
         await cancelVoiceStudio()
-        await installTask?.value
         _ = await transitionTask?.result
         await synthesizer.unloadModel()
         playback.stop()
 
         modelTransitionTask = nil
-        downloadTask = nil
         statusText = "Service stopped"
         revision &+= 1
     }
@@ -484,7 +493,7 @@ public final class SayItBackendService: SayItService {
             try await selectModel(ModelID(id))
             return .accepted
         case .installModel(let id):
-            try installModel(ModelID(id))
+            try await installModel(ModelID(id))
             return .accepted
         case .cancelModelInstall:
             cancelModelInstall()
@@ -2488,54 +2497,32 @@ public final class SayItBackendService: SayItService {
         }
     }
 
-    private func installModel(_ id: ModelID) throws {
-        guard downloadTask == nil else {
-            throw ServiceFailure(
-                code: "model.download_in_progress",
-                message: "Another model download is already in progress."
-            )
+    private func applyInstallationChange(
+        _ change: ModelInstallationSession.Change
+    ) {
+        if let statusText = change.statusText {
+            self.statusText = statusText
         }
-        guard let model = models.first(where: { $0.id == id }) else {
-            throw ServiceFailure(
-                code: "model.not_found",
-                message: "The requested model was not found."
-            )
+        if change.clearServiceError {
+            errorMessage = nil
         }
-        errorMessage = nil
-        modelInstallError = nil
-        downloadSequence &+= 1
-        let sequence = downloadSequence
-        cancelingDownloadSequence = nil
-        downloadProgress = ModelDownloadProgress(
-            modelID: id,
-            state: .queued,
-            completedBytes: 0,
-            totalBytes: model.downloadByteCount,
-            bytesPerSecond: 0
-        )
-        statusText = "Preparing model download"
+        if change.diagnosticsChanged {
+            diagnosticsRevision &+= 1
+        }
         revision &+= 1
-        downloadTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.modelManager.install(id) { progress in
-                    await self.setDownloadProgress(
-                        progress,
-                        sequence: sequence
-                    )
-                }
-                try Task.checkCancellation()
-                try await self.finishInstall(id, sequence: sequence)
-            } catch is CancellationError {
-                self.finishCanceledInstall(id, sequence: sequence)
-            } catch {
-                self.finishFailedInstall(
-                    error,
-                    modelID: id,
-                    sequence: sequence
-                )
-            }
+        guard change.refreshModelCatalog else { return }
+        Task { [weak self] in
+            guard let self, !self.isShuttingDown else { return }
+            let models = await self.modelManager.models()
+            guard !self.isShuttingDown else { return }
+            self.models = models
+            self.modelsRevision &+= 1
+            self.revision &+= 1
         }
+    }
+
+    private func installModel(_ id: ModelID) async throws {
+        try await installation.install(id)
     }
 
     private func addCommunityModel(
@@ -2580,42 +2567,14 @@ public final class SayItBackendService: SayItService {
     }
 
     private func importModelDirectory(_ source: URL) async throws {
-        let model = try await communityModelResolver.resolveLocal(
-            directory: source
-        )
-        try await modelManager.importLocalModel(model, from: source)
-        try await synthesizer.prepareDependencies(for: model)
-        try await modelManager.markDependenciesVerified(model.id)
+        try await installation.importDirectory(source)
         models = await modelManager.models()
-        installedModelIDs = await modelManager.installedModelIDs()
         modelsRevision &+= 1
         revision &+= 1
     }
 
     private func cancelModelInstall() {
-        guard let current = downloadProgress else { return }
-        guard downloadTask != nil else {
-            downloadProgress = nil
-            modelInstallError = nil
-            statusText = "Ready to speak"
-            revision &+= 1
-            return
-        }
-        guard cancelingDownloadSequence != downloadSequence else { return }
-        cancelingDownloadSequence = downloadSequence
-        downloadProgress = ModelDownloadProgress(
-            modelID: current.modelID,
-            state: .canceling,
-            completedBytes: current.completedBytes,
-            totalBytes: current.totalBytes,
-            bytesPerSecond: 0
-        )
-        downloadTask?.cancel()
-        Task {
-            await modelManager.cancelInstall(current.modelID)
-        }
-        statusText = "Canceling model download"
-        revision &+= 1
+        installation.cancel()
     }
 
     private func removeModel(_ id: ModelID) async throws {
@@ -2647,137 +2606,9 @@ public final class SayItBackendService: SayItService {
         }
         try await modelManager.remove(id)
         models = await modelManager.models()
-        installedModelIDs = await modelManager.installedModelIDs()
+        await installation.loadInstalledModels()
         modelsRevision &+= 1
         revision &+= 1
-    }
-
-    private func setDownloadProgress(
-        _ progress: ModelDownloadProgress,
-        sequence: UInt64
-    ) {
-        guard sequence == downloadSequence,
-              cancelingDownloadSequence != sequence,
-              downloadTask != nil else {
-            return
-        }
-        let visibleProgress = if progress.state == .installed {
-            ModelDownloadProgress(
-                modelID: progress.modelID,
-                state: .verifying,
-                completedBytes: progress.completedBytes,
-                totalBytes: progress.totalBytes,
-                bytesPerSecond: 0
-            )
-        } else {
-            progress
-        }
-        downloadProgress = visibleProgress
-        statusText = visibleProgress.state == .verifying
-            ? "Finishing model setup"
-            : "Downloading model"
-        revision &+= 1
-    }
-
-    private func finishInstall(
-        _ id: ModelID,
-        sequence: UInt64
-    ) async throws {
-        guard sequence == downloadSequence else { return }
-        if let current = downloadProgress {
-            downloadProgress = ModelDownloadProgress(
-                modelID: id,
-                state: .verifying,
-                completedBytes: current.completedBytes,
-                totalBytes: current.totalBytes,
-                bytesPerSecond: 0
-            )
-            statusText = "Finishing model setup"
-            revision &+= 1
-        }
-        if let model = models.first(where: { $0.id == id }) {
-            try Task.checkCancellation()
-            try await synthesizer.prepareDependencies(for: model)
-            try Task.checkCancellation()
-            try await modelManager.markDependenciesVerified(id)
-        }
-        try Task.checkCancellation()
-        guard sequence == downloadSequence else { return }
-        installedModelIDs = await modelManager.installedModelIDs()
-        models = await modelManager.models()
-        modelsRevision &+= 1
-        downloadTask = nil
-        downloadProgress = nil
-        cancelingDownloadSequence = nil
-        modelInstallError = nil
-        statusText = "Ready to speak"
-        revision &+= 1
-    }
-
-    private func finishCanceledInstall(
-        _ id: ModelID,
-        sequence: UInt64
-    ) {
-        guard sequence == downloadSequence else { return }
-        let current = downloadProgress
-        downloadTask = nil
-        cancelingDownloadSequence = nil
-        downloadProgress = ModelDownloadProgress(
-            modelID: id,
-            state: .paused,
-            completedBytes: current?.completedBytes ?? 0,
-            totalBytes: current?.totalBytes ?? 0,
-            bytesPerSecond: 0
-        )
-        statusText = "Download paused"
-        revision &+= 1
-    }
-
-    private func finishFailedInstall(
-        _ error: Error,
-        modelID: ModelID,
-        sequence: UInt64
-    ) {
-        guard sequence == downloadSequence else { return }
-        let current = downloadProgress
-        downloadTask = nil
-        cancelingDownloadSequence = nil
-        downloadProgress = ModelDownloadProgress(
-            modelID: modelID,
-            state: .failed,
-            completedBytes: current?.completedBytes ?? 0,
-            totalBytes: current?.totalBytes ?? 0,
-            bytesPerSecond: 0
-        )
-        modelInstallError = ModelInstallErrorSnapshot(
-            modelID: modelID.rawValue,
-            message: error.localizedDescription
-        )
-        statusText = "Model download failed"
-        revision &+= 1
-        let systemError = error as NSError
-        // Never export descriptions, userInfo, URLs, or arbitrary domains.
-        let diagnosticDomain: String? = switch systemError.domain {
-        case NSCocoaErrorDomain, NSURLErrorDomain, NSPOSIXErrorDomain:
-            systemError.domain
-        default:
-            nil
-        }
-        let diagnosticCode = diagnosticDomain == nil ? nil : systemError.code
-        Task { [weak self] in
-            guard let self else { return }
-            await self.diagnostics.record(
-                DiagnosticEvent(
-                    severity: .error,
-                    category: .download,
-                    code: "model.install_failed",
-                    errorDomain: diagnosticDomain,
-                    errorCode: diagnosticCode
-                )
-            )
-            self.diagnosticsRevision &+= 1
-            self.revision &+= 1
-        }
     }
 
     private func replayHistory(_ id: UUID) async throws {

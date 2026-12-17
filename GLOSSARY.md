@@ -52,3 +52,11 @@ publication.
 
 **Managed dependency**: a companion download listed in the bundled catalog and
 stored in the shared model cache.
+
+**Model installation session**: the backend module that owns one in-flight
+model acquisition (catalog install, managed-dependency repair, or local
+import), including single-flight, stale-progress fencing, the verifying tail,
+and the published download progress and installed set. A model enters the
+published installed set only after that tail stamps verification.
+Text-processor preparation is part of the tail and is not a managed
+dependency.
