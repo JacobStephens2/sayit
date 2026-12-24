@@ -4,6 +4,50 @@ import Testing
 
 @Suite("Text cleanup regressions")
 struct TextCleanupRegressionTests {
+    @Test("Comments between non-ASCII characters preserve every word")
+    func repeatedHTMLComments() async throws {
+        let cleaner = TextCleaner()
+        for count in [4_000, 8_000] {
+            let html = Data(String(repeating: "é<!-- -->", count: count).utf8)
+            let result = try await cleaner.ingest(.init(source: .clipboard, html: html))
+            #expect(result.text == String(repeating: "é", count: count))
+        }
+    }
+
+    @Test
+    func keepsVisibleBody() async throws {
+        for html in [
+            "<head><title>Title</title><body><p>Read</p>",
+            "<svg/><p>Read</p>",
+            #"<script>const str = "<!--";</script><p>Read</p>"#
+        ] {
+            let result = try await TextCleaner().ingest(.init(source: .clipboard, html: Data(html.utf8)))
+            #expect(result.text == "Read")
+        }
+    }
+
+    @Test
+    func skipsNestedGraphics() async throws {
+        let html = "<p>Before.</p><svg><svg></svg><text>Hidden</text></svg><p>After.</p>"
+        let result = try await TextCleaner().ingest(.init(source: .clipboard, html: Data(html.utf8)))
+        #expect(result.text == "Before.\nAfter.")
+    }
+
+    @Test
+    func speaksLinkedImageAltText() async throws {
+        let result = try await TextCleaner().ingest(
+            .init(source: .clipboard, plainText: "[![Logo](image.png)](project)")
+        )
+        #expect(result.text == "Logo")
+    }
+
+    @Test
+    func decodesNamedEntities() async throws {
+        let html = "<p>Caf&eacute; &pound;2</p>"
+        let result = try await TextCleaner().ingest(.init(source: .clipboard, html: Data(html.utf8)))
+        #expect(result.text == "Café £2")
+    }
+
     @Test("Raw Markdown over one MiB is refused even when cleanup would leave one letter")
     func rejectsOversizedMarkup() async throws {
         let limit = 1_048_576
@@ -164,6 +208,13 @@ struct TextCleanupRegressionTests {
             let result = try await TextCleaner().ingest(payload)
             #expect(result.text == "Read &lt; A B & ©.\nLast line.")
         }
+    }
+
+    @Test("Unrecognized and incomplete entities stay literal before a valid reference")
+    func preservesInvalidEntities() async throws {
+        let html = Data("<p>&unknown; &#x110000; &unfinished and &amp;.</p>".utf8)
+        let result = try await TextCleaner().ingest(.init(source: .clipboard, html: html))
+        #expect(result.text == "&unknown; &#x110000; &unfinished and &.")
     }
 
     @Test("Cleanup disabled leaves markup untouched")

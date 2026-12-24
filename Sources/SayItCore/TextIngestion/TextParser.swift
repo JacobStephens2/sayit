@@ -42,8 +42,7 @@ struct TextParser: Sendable {
             guard let raw = decodeHTMLSource(html) else {
                 throw TextIngestionError.invalidRepresentation
             }
-            let cleaned = HTMLTextExtractor(options: options).extract(raw)
-            parsed = (cleaned.text, "HTML", cleaned.removedCodeBlocks)
+            parsed = cleanHTML(raw)
         } else if let richText = payload.richText {
             parsed = (try cleanRichText(richText), "Rich text", 0)
         } else if let plainText {
@@ -92,6 +91,15 @@ struct TextParser: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func cleanHTML(_ source: String) -> (
+        text: String,
+        sourceFormat: String,
+        removedCodeBlocks: Int
+    ) {
+        let cleaned = HTMLTextExtractor(options: options).extract(source)
+        return (cleaned.text, "HTML", cleaned.removedCodeBlocks)
+    }
+
     private func cleanPlainText(_ input: String) -> (
         text: String,
         sourceFormat: String,
@@ -106,8 +114,7 @@ struct TextParser: Sendable {
 
         // Code examples may contain HTML. Classify their enclosing fences first.
         if !hasFences, looksLikeHTML(detectionInput) {
-            let cleaned = HTMLTextExtractor(options: options).extract(input)
-            return (cleaned.text, "HTML", cleaned.removedCodeBlocks)
+            return cleanHTML(input)
         }
 
         if hasFences || looksLikeMarkdown(detectionInput) {
@@ -198,7 +205,7 @@ struct TextParser: Sendable {
     }
 
     // Consume each label and destination once, even for incomplete copies.
-    private func markdownLabels(in input: String) -> String? {
+    private func markdownLabels(in input: String, imagesOnly: Bool = false) -> String? {
         var remaining = input[...]
         var cursor = input.startIndex
         var output = ""
@@ -216,7 +223,7 @@ struct TextParser: Sendable {
             var prefix = input[cursor..<open]
             if prefix.last == "!" {
                 prefix = prefix.dropLast()
-            } else if label.isEmpty {
+            } else if imagesOnly || label.isEmpty {
                 continue
             }
             output += prefix
@@ -229,7 +236,13 @@ struct TextParser: Sendable {
     }
 
     private func cleanMarkdownInline(_ input: String) -> String {
-        var working = markdownLabels(in: input) ?? input
+        // Collapse image descriptions first so a surrounding link can use
+        // that description as its label in the second pass.
+        var working = input
+        if input.contains("![") {
+            working = markdownLabels(in: input, imagesOnly: true) ?? input
+        }
+        working = markdownLabels(in: working) ?? working
         working = replacingMatches(in: working, pattern: #"(?<!\\)\*\*([^*]+)(?<!\\)\*\*"#, with: "$1")
         working = replacingMatches(
             in: working,

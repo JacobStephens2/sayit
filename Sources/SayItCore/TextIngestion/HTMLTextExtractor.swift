@@ -5,6 +5,7 @@ struct HTMLTextExtractor {
     private static let hidden: Set<String> = [
         "script", "style", "head", "noscript", "template", "svg", "canvas", "iframe", "object"
     ]
+    private static let rawText: Set<String> = ["script", "style", "title"]
     private static let blocks: Set<String> = [
         "p", "div", "main", "section", "article", "header", "footer", "nav", "aside",
         "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "address", "figure",
@@ -18,28 +19,39 @@ struct HTMLTextExtractor {
         guard options.stripHTML || options.stripCodeBlocks else { return (source, 0) }
         var remaining = source[...]
         var output = ""
-        var skipped: String?
+        var skipped: [String] = []
         var removed = 0
 
         while !remaining.isEmpty {
             let text = remaining.prefix { $0 != "<" }
-            if skipped == nil {
+            if skipped.isEmpty {
                 output += options.stripHTML ? Self.decodeEntities(text) : String(text)
             }
             remaining = remaining[text.endIndex...]
             guard !remaining.isEmpty else { break }
 
-            let start = remaining
-            guard let tag = Self.readTag(from: &remaining) else {
-                if skipped == nil { output += start[..<remaining.startIndex] }
+            // Inside raw text only an end tag can change the visible content.
+            if let open = skipped.last, Self.rawText.contains(open), !remaining.hasPrefix("</") {
+                remaining.removeFirst()
                 continue
             }
-            if let open = skipped {
-                if tag.closing && tag.name == open { skipped = nil }
+            let start = remaining
+            guard let tag = Self.readTag(from: &remaining) else {
+                if skipped.isEmpty { output += start[..<remaining.startIndex] }
+                continue
+            }
+            if skipped.last == "head", !tag.closing,
+               tag.name == "body" || Self.blocks.contains(tag.name) {
+                skipped.removeLast()
+            }
+            if let open = skipped.last, tag.closing && tag.name == open {
+                skipped.removeLast()
             } else if !tag.closing && options.stripHTML && Self.hidden.contains(tag.name) {
-                skipped = tag.name
+                if !tag.selfClosing { skipped.append(tag.name) }
+            } else if !skipped.isEmpty {
+                continue
             } else if !tag.closing && tag.name == "pre" && options.stripCodeBlocks {
-                skipped = tag.name
+                skipped.append(tag.name)
                 removed += 1
                 output += options.stripHTML ? "\n\n" : "<br><br>"
             } else if options.stripHTML {
@@ -51,17 +63,23 @@ struct HTMLTextExtractor {
         return (output, removed)
     }
 
+    private struct Tag {
+        let name: String
+        let closing: Bool
+        let selfClosing: Bool
+    }
+
     // Always consume at least the opening '<'. A malformed tag must never
     // make the next iteration rescan the same suffix.
-    private static func readTag(from input: inout Substring) -> (name: String, closing: Bool)? {
+    private static func readTag(from input: inout Substring) -> Tag? {
         input.removeFirst()
         if input.hasPrefix("!--") {
-            if let end = input.dropFirst(3).range(of: "-->", options: .literal) {
-                input = input[end.upperBound...]
-            } else {
-                input = input[input.endIndex...]
-            }
-            return ("!", false)
+            input.removeFirst(3)
+            // Search on native indices. Bridging every remaining suffix to
+            // Foundation copies non-ASCII text repeatedly.
+            while !input.isEmpty && !input.hasPrefix("-->") { input.removeFirst() }
+            input = input.dropFirst(3)
+            return Tag(name: "!", closing: false, selfClosing: true)
         }
         let closing = input.first == "/"
         if closing { input.removeFirst() }
@@ -71,6 +89,7 @@ struct HTMLTextExtractor {
         let name = input.prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" && $0 != "<" }
         input = input[name.endIndex...]
         var quote: Character?
+        var previous: Character?
         while let character = input.first {
             if quote == nil && character == "<" { return nil }
             input.removeFirst()
@@ -79,8 +98,9 @@ struct HTMLTextExtractor {
             } else if character == "\"" || character == "'" {
                 quote = character
             } else if character == ">" {
-                return (name.lowercased(), closing)
+                return Tag(name: name.lowercased(), closing: closing, selfClosing: previous == "/")
             }
+            previous = character
         }
         return nil
     }
@@ -98,7 +118,20 @@ struct HTMLTextExtractor {
     private static let entities = [
         "nbsp": " ", "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'",
         "copy": "©", "reg": "®", "trade": "™", "hellip": "…", "ndash": "–", "mdash": "—",
-        "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”", "bull": "•"
+        "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”", "bull": "•",
+        "cent": "¢", "pound": "£", "yen": "¥", "euro": "€", "sect": "§", "para": "¶",
+        "laquo": "«", "raquo": "»", "deg": "°", "plusmn": "±", "times": "×", "divide": "÷",
+        "frac14": "¼", "frac12": "½", "frac34": "¾", "micro": "µ", "szlig": "ß",
+        "Agrave": "À", "Aacute": "Á", "Acirc": "Â", "Atilde": "Ã", "Auml": "Ä", "Aring": "Å",
+        "AElig": "Æ", "Ccedil": "Ç", "Egrave": "È", "Eacute": "É", "Ecirc": "Ê", "Euml": "Ë",
+        "Igrave": "Ì", "Iacute": "Í", "Icirc": "Î", "Iuml": "Ï", "ETH": "Ð", "Ntilde": "Ñ",
+        "Ograve": "Ò", "Oacute": "Ó", "Ocirc": "Ô", "Otilde": "Õ", "Ouml": "Ö", "Oslash": "Ø",
+        "Ugrave": "Ù", "Uacute": "Ú", "Ucirc": "Û", "Uuml": "Ü", "Yacute": "Ý", "THORN": "Þ",
+        "agrave": "à", "aacute": "á", "acirc": "â", "atilde": "ã", "auml": "ä", "aring": "å",
+        "aelig": "æ", "ccedil": "ç", "egrave": "è", "eacute": "é", "ecirc": "ê", "euml": "ë",
+        "igrave": "ì", "iacute": "í", "icirc": "î", "iuml": "ï", "eth": "ð", "ntilde": "ñ",
+        "ograve": "ò", "oacute": "ó", "ocirc": "ô", "otilde": "õ", "ouml": "ö", "oslash": "ø",
+        "ugrave": "ù", "uacute": "ú", "ucirc": "û", "uuml": "ü", "yacute": "ý", "thorn": "þ", "yuml": "ÿ"
     ]
 
     private static func decodeEntities(_ text: Substring) -> String {
