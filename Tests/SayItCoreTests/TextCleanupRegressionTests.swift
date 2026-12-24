@@ -14,6 +14,29 @@ struct TextCleanupRegressionTests {
         }
     }
 
+    @Test("A trailing null in a hidden start tag does not reveal its text")
+    func trailingNullInHiddenStartTag() async throws {
+        let samples = [
+            "<script\u{0}>SECRET</script><p>Read</p>",
+            "<script\u{0} >SECRET</script><p>Read</p>",
+            "<style\u{0}>SECRET</style><p>Read</p>",
+            "<head\u{0}><title>SECRET</title></head><p>Read</p>",
+            "<SCRIPT\u{0}>SECRET</script><p>Read</p>",
+            "<noscript\u{0}>SECRET</noscript><p>Read</p>",
+            "<iframe\u{0}>SECRET</iframe><p>Read</p>",
+            "<object\u{0}>SECRET</object><p>Read</p>",
+            "<template\u{0}>SECRET</template><p>Read</p>",
+            "<canvas\u{0}>SECRET</canvas><p>Read</p>",
+            "<svg\u{0}><text>SECRET</text></svg><p>Read</p>"
+        ]
+        for html in samples {
+            let result = try await TextCleaner().ingest(
+                .init(source: .clipboard, html: Data(html.utf8))
+            )
+            #expect(result.text == "Read")
+        }
+    }
+
     @Test
     func keepsVisibleBody() async throws {
         for html in [

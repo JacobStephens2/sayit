@@ -86,8 +86,12 @@ struct HTMLTextExtractor {
         guard let first = input.first, first.isLetter || first == "!" || first == "?" else {
             return nil
         }
-        let name = input.prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" && $0 != "<" }
+        // A trailing NUL is not part of the name, so <script\0> is still script.
+        var name = input.prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" && $0 != "<" }
         input = input[name.endIndex...]
+        if !closing {
+            while name.last == "\0" { name = name.dropLast() }
+        }
         var quote: Character?
         var previous: Character?
         while let character = input.first {
