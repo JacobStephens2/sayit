@@ -37,6 +37,34 @@ struct TextCleanupRegressionTests {
         }
     }
 
+    @Test("A self-closing hidden tag skips through its end tag and no further")
+    func selfClosingHiddenTagSkipsThroughEndTag() async throws {
+        let samples = [
+            "<script/>SECRET</script><p>Read</p>",
+            "<script />SECRET</script><p>Read</p>",
+            "<script src=\"x\"/>SECRET</script><p>Read</p>",
+            "<Script/>SECRET</script><p>Read</p>",
+            "<style/>SECRET</style><p>Read</p>",
+            "<svg/>SECRET</svg><p>Read</p>",
+            "<iframe/>SECRET</iframe><p>Read</p>",
+            "<head/>SECRET</head><p>Read</p>",
+            "<noscript/>SECRET</noscript><p>Read</p>",
+            "<template/>SECRET</template><p>Read</p>",
+            "<object/>SECRET</object><p>Read</p>",
+            "<canvas/>SECRET</canvas><p>Read</p>",
+            "<script\u{0}/>SECRET</script><p>Read</p>",
+            "<script/><p>Read</p>",
+            "<svg/><svg></svg><p>Read</p>",
+            "<iframe/><p>Read</p>"
+        ]
+        for html in samples {
+            let result = try await TextCleaner().ingest(
+                .init(source: .clipboard, html: Data(html.utf8))
+            )
+            #expect(result.text == "Read")
+        }
+    }
+
     @Test
     func keepsVisibleBody() async throws {
         for html in [

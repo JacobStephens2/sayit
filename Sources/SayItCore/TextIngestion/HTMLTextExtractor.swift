@@ -21,6 +21,9 @@ struct HTMLTextExtractor {
         var output = ""
         var skipped: [String] = []
         var removed = 0
+        // A failed end-tag search covers every later offset, so repeated
+        // empty tags do not rescan the same suffix.
+        var noEndTagFrom: [String: String.Index] = [:]
 
         while !remaining.isEmpty {
             let text = remaining.prefix { $0 != "<" }
@@ -47,7 +50,17 @@ struct HTMLTextExtractor {
             if let open = skipped.last, tag.closing && tag.name == open {
                 skipped.removeLast()
             } else if !tag.closing && options.stripHTML && Self.hidden.contains(tag.name) {
-                if !tag.selfClosing { skipped.append(tag.name) }
+                if !tag.selfClosing {
+                    skipped.append(tag.name)
+                } else if skipped.isEmpty {
+                    // <script/>... </script> still hides the middle. No end tag leaves the rest.
+                    let alreadyAbsent = noEndTagFrom[tag.name].map { $0 <= remaining.startIndex } ?? false
+                    if !alreadyAbsent, let after = Self.index(afterEndTag: tag.name, in: remaining) {
+                        remaining = remaining[after...]
+                    } else if !alreadyAbsent {
+                        noEndTagFrom[tag.name] = remaining.startIndex
+                    }
+                }
             } else if !skipped.isEmpty {
                 continue
             } else if !tag.closing && tag.name == "pre" && options.stripCodeBlocks {
@@ -105,6 +118,40 @@ struct HTMLTextExtractor {
                 return Tag(name: name.lowercased(), closing: closing, selfClosing: previous == "/")
             }
             previous = character
+        }
+        return nil
+    }
+
+    /// Index just after a case-insensitive `</name>` end tag, or nil if it is absent.
+    private static func index(afterEndTag name: String, in input: Substring) -> String.Index? {
+        let target = name.lowercased()
+        var cursor = input.startIndex
+        while let bracket = input[cursor...].firstIndex(of: "<") {
+            let afterBracket = input.index(after: bracket)
+            guard afterBracket < input.endIndex, input[afterBracket] == "/" else {
+                cursor = afterBracket
+                continue
+            }
+            var scan = input.index(after: afterBracket)
+            let candidateStart = scan
+            while scan < input.endIndex {
+                let character = input[scan]
+                if character.isWhitespace || character == "/" || character == ">" || character == "<" {
+                    break
+                }
+                scan = input.index(after: scan)
+            }
+            if input[candidateStart..<scan].lowercased() == target,
+               scan < input.endIndex,
+               input[scan] != "<" {
+                while scan < input.endIndex, input[scan] != ">", input[scan] != "<" {
+                    scan = input.index(after: scan)
+                }
+                if scan < input.endIndex, input[scan] == ">" {
+                    return input.index(after: scan)
+                }
+            }
+            cursor = afterBracket
         }
         return nil
     }
