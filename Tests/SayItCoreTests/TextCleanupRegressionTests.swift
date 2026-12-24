@@ -4,6 +4,50 @@ import Testing
 
 @Suite("Text cleanup regressions")
 struct TextCleanupRegressionTests {
+    @Test("Raw Markdown over one MiB is refused even when cleanup would leave one letter")
+    func rejectsOversizedMarkup() async throws {
+        let limit = 1_048_576
+        let heading = "# A" + String(repeating: " ", count: limit - 3)
+        let cleaner = TextCleaner()
+        let accepted = try await cleaner.ingest(.init(source: .clipboard, plainText: heading))
+        #expect(accepted.text == "A")
+        await #expect(throws: TextIngestionError.inputTooLarge(limit: limit)) {
+            try await cleaner.ingest(.init(source: .clipboard, plainText: heading + " "))
+        }
+    }
+
+    @Test("The byte limit covers all supplied formats before format selection or passthrough")
+    func limitsRawRepresentations() async {
+        let limit = 1_048_576
+        let oversized = Data(repeating: 32, count: limit + 1)
+        for payload in [
+            TextSourcePayload(source: .clipboard, html: oversized, plainText: "Short"),
+            TextSourcePayload(source: .clipboard, richText: oversized, plainText: "Short"),
+            TextSourcePayload(source: .clipboard, plainText: String(repeating: "é", count: limit / 2 + 1))
+        ] {
+            for enabled in [true, false] {
+                let cleaner = TextCleaner(options: .init(isEnabled: enabled))
+                await #expect(throws: TextIngestionError.inputTooLarge(limit: limit)) {
+                    try await cleaner.ingest(payload)
+                }
+            }
+        }
+    }
+
+    @Test("Incomplete markup stays literal alongside complete tags, links and code spans")
+    func incompleteMarkup() async throws {
+        let cleaner = TextCleaner()
+        let brackets = String(repeating: "[", count: 8_192)
+        let markdown = "Read \(brackets)[label](local) and ``a`b``."
+        let spoken = try await cleaner.ingest(.init(source: .clipboard, plainText: markdown))
+        #expect(spoken.text == "Read \(brackets)label and a`b.")
+
+        let angles = String(repeating: "<", count: 8_192)
+        let html = Data("<p>Read</p>\(angles)".utf8)
+        let extracted = try await cleaner.ingest(.init(source: .clipboard, html: html))
+        #expect(extracted.text == "Read\n\(angles)")
+    }
+
     @Test("Whitespace cleanup never guesses spaces inside technical tokens")
     func preservesTechnicalTokens() async throws {
         let text = "file.Name v1.Beta https://example.test/Some.Path?q=Next!Value U.S.A. First.Next!Another?Last"
@@ -99,18 +143,27 @@ struct TextCleanupRegressionTests {
         #expect(result.text == #"Title file_name \*literal\* \_literal\_ unmatched`"#)
     }
 
-    @Test("HTML extraction and importer failure both preserve exact block boundaries", arguments: [true, false])
-    func htmlBoundaries(failImporter: Bool) throws {
+    @Test("Local HTML extraction preserves exact block boundaries")
+    func htmlBoundaries() async throws {
         let html = Data("<p>First.</p><ul><li>One</li><li>Two</li></ul><table><tr><td>Left</td><td>Right</td></tr></table><p>Last<br>line.</p>".utf8)
-        let parser = TextParser()
-        let extracted: String
-        if failImporter {
-            extracted = try parser.cleanHTML(html) { _ in throw TextIngestionError.invalidRepresentation }.text
-        } else {
-            extracted = try parser.cleanHTML(html).text
-        }
-        let result = try parser.parse(.init(source: .clipboard, plainText: extracted))
+        let result = try await TextCleaner().ingest(.init(source: .clipboard, html: html))
         #expect(result.text == "First.\nOne\nTwo\nLeft Right\nLast\nline.")
+    }
+
+    @Test("HTML data and pasted markup decode entities once and skip non-readable content")
+    func localHTML() async throws {
+        let html = """
+        <p title="a > b">Read &amp;lt; &#x41; &#66; &amp; &copy;.</p>
+        <!-- comment --><style>body { color: red }</style><script>ignored</script>
+        <p>Last&nbsp;line.</p>
+        """
+        for payload in [
+            TextSourcePayload(source: .clipboard, html: Data(html.utf8)),
+            TextSourcePayload(source: .clipboard, plainText: html)
+        ] {
+            let result = try await TextCleaner().ingest(payload)
+            #expect(result.text == "Read &lt; A B & ©.\nLast line.")
+        }
     }
 
     @Test("Cleanup disabled leaves markup untouched")

@@ -2,6 +2,8 @@ import AppKit
 import Foundation
 
 struct TextParser: Sendable {
+    /// Per representation, measured before decoding, format detection or cleanup.
+    static let maximumInputBytes = 1_048_576
     var options = TextCleaningOptions()
 
     func parse(_ payload: TextSourcePayload) throws -> (
@@ -10,6 +12,12 @@ struct TextParser: Sendable {
         removedCodeBlocks: Int,
         normalizedWhitespace: Bool
     ) {
+        let limit = Self.maximumInputBytes
+        guard (payload.plainText?.utf8.count ?? 0) <= limit,
+              (payload.html?.count ?? 0) <= limit,
+              (payload.richText?.count ?? 0) <= limit else {
+            throw TextIngestionError.inputTooLarge(limit: limit)
+        }
         guard options.isEnabled else {
             return try rawPassthrough(payload)
         }
@@ -31,15 +39,11 @@ struct TextParser: Sendable {
                || (options.stripHTML && !plainTextMirrorsHTML)) {
             parsed = cleanPlainText(plainText)
         } else if let html = payload.html {
-            if options.stripHTML {
-                let cleaned = try cleanHTML(html)
-                parsed = (cleaned.text, "HTML", cleaned.removedCodeBlocks)
-            } else if let raw = decodeHTMLSource(html) {
-                let cleaned = removeHTMLCodeBlocks(from: raw)
-                parsed = (cleaned.text, "HTML", cleaned.removedCodeBlocks)
-            } else {
+            guard let raw = decodeHTMLSource(html) else {
                 throw TextIngestionError.invalidRepresentation
             }
+            let cleaned = HTMLTextExtractor(options: options).extract(raw)
+            parsed = (cleaned.text, "HTML", cleaned.removedCodeBlocks)
         } else if let richText = payload.richText {
             parsed = (try cleanRichText(richText), "Rich text", 0)
         } else if let plainText {
@@ -101,15 +105,8 @@ struct TextParser: Sendable {
         ) != nil
 
         // Code examples may contain HTML. Classify their enclosing fences first.
-        if !hasFences, options.stripHTML,
-           looksLikeHTML(detectionInput),
-           let data = detectionInput.data(using: .utf8),
-           let html = try? cleanHTML(data) {
-            return (html.text, "HTML", html.removedCodeBlocks)
-        }
-
-        if !hasFences, !options.stripHTML, looksLikeHTML(detectionInput) {
-            let cleaned = removeHTMLCodeBlocks(from: input)
+        if !hasFences, looksLikeHTML(detectionInput) {
+            let cleaned = HTMLTextExtractor(options: options).extract(input)
             return (cleaned.text, "HTML", cleaned.removedCodeBlocks)
         }
 
@@ -147,11 +144,10 @@ struct TextParser: Sendable {
     private func cleanMarkdownLine(_ line: String) -> String {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return "" }
-        if trimmed.range(
-            of: #"^(([-*_])\s*){3,}$|^=+$"#,
-            options: .regularExpression
-        ) != nil {
-            return ""
+        if trimmed.allSatisfy({ $0 == "=" }) { return "" }
+        if let first = trimmed.first, "-*_".contains(first) {
+            let markers = trimmed.filter { !$0.isWhitespace }
+            if markers.count >= 3 && markers.allSatisfy({ "-*_".contains($0) }) { return "" }
         }
         var working = trimmed
         var prefix = ""
@@ -168,34 +164,72 @@ struct TextParser: Sendable {
     }
 
     private func cleanMarkdownCodeSpans(_ input: String) -> String {
-        guard let expression = try? NSRegularExpression(
-            pattern: #"(?<![\\`])(`+)(?!`)(.+?)\1(?!`)"#
-        ) else { return cleanMarkdownInline(input) }
+        guard input.contains("`") else { return cleanMarkdownInline(input) }
+        // Record the last run of each width so unmatched delimiters never
+        // trigger a search through the rest of the line.
+        var runs: [(range: Range<String.Index>, width: Int)] = []
+        var lastRun: [Int: Int] = [:]
+        var remaining = input[...]
+        while let start = remaining.firstIndex(of: "`") {
+            let run = remaining[start...].prefix { $0 == "`" }
+            let width = run.utf8.count
+            lastRun[width] = runs.count
+            runs.append((start..<run.endIndex, width))
+            remaining = remaining[run.endIndex...]
+        }
+
         var output = ""
         var cursor = input.startIndex
-        for match in expression.matches(in: input, range: NSRange(input.startIndex..., in: input)) {
-            guard let range = Range(match.range, in: input),
-                  let literal = Range(match.range(at: 2), in: input) else { continue }
-            output += cleanMarkdownInline(String(input[cursor..<range.lowerBound]))
-            output += input[literal]
-            cursor = range.upperBound
+        var index = 0
+        while index < runs.count {
+            let opening = runs[index]
+            index += 1
+            guard let last = lastRun[opening.width], last >= index,
+                  input[..<opening.range.lowerBound].last != "\\" else { continue }
+            while runs[index].width != opening.width { index += 1 }
+            let closing = runs[index].range
+            output += cleanMarkdownInline(String(input[cursor..<opening.range.lowerBound]))
+            output += input[opening.range.upperBound..<closing.lowerBound]
+            cursor = closing.upperBound
+            index += 1
         }
         output += cleanMarkdownInline(String(input[cursor...]))
         return output
     }
 
+    // Consume each label and destination once, even for incomplete copies.
+    private func markdownLabels(in input: String) -> String? {
+        var remaining = input[...]
+        var cursor = input.startIndex
+        var output = ""
+        while let start = remaining.firstIndex(of: "["),
+              let end = remaining[start...].firstIndex(of: "]") {
+            remaining = remaining[end...].dropFirst()
+            guard remaining.first == "(" else { continue }
+            remaining = remaining.dropFirst()
+            guard let close = remaining.firstIndex(of: ")") else { break }
+            let destination = remaining[..<close]
+            remaining = remaining[close...].dropFirst()
+            guard !destination.isEmpty,
+                  let open = input[start..<end].lastIndex(of: "[") else { continue }
+            let label = input[open..<end].dropFirst()
+            var prefix = input[cursor..<open]
+            if prefix.last == "!" {
+                prefix = prefix.dropLast()
+            } else if label.isEmpty {
+                continue
+            }
+            output += prefix
+            output += label
+            cursor = remaining.startIndex
+        }
+        guard cursor != input.startIndex else { return nil }
+        output += input[cursor...]
+        return output
+    }
+
     private func cleanMarkdownInline(_ input: String) -> String {
-        var working = input
-        working = replacingMatches(
-            in: working,
-            pattern: #"!\[([^\]]*)\]\([^)]+\)"#,
-            with: "$1"
-        )
-        working = replacingMatches(
-            in: working,
-            pattern: #"\[([^\]]+)\]\([^)]+\)"#,
-            with: "$1"
-        )
+        var working = markdownLabels(in: input) ?? input
         working = replacingMatches(in: working, pattern: #"(?<!\\)\*\*([^*]+)(?<!\\)\*\*"#, with: "$1")
         working = replacingMatches(
             in: working,
@@ -210,102 +244,6 @@ struct TextParser: Sendable {
         )
         working = replacingMatches(in: working, pattern: #"(?<!\\)~~([^~]+)(?<!\\)~~"#, with: "$1")
         return working
-    }
-
-    // The importer is injectable so boundary preservation is tested on failure too.
-    func cleanHTML(
-        _ data: Data,
-        using importer: (Data) throws -> String = TextParser.readHTML
-    ) throws -> (text: String, removedCodeBlocks: Int) {
-        guard var source = decodeHTMLSource(data) else {
-            throw TextIngestionError.invalidRepresentation
-        }
-
-        source = removingMatches(
-            in: source,
-            pattern: #"(?is)<!--.*?-->|<(script|style|head|noscript|template|svg|canvas|iframe|object)\b[^>]*>.*?</\1>"#
-        )
-        let codeCleanup = removeHTMLCodeBlocks(from: source)
-        source = codeCleanup.text
-        // Importers can discard <br> inside lists or collapse whitespace. Use a
-        // collision-free text marker and restore it after either extraction path.
-        var boundary = "SAYITBOUNDARY" + UUID().uuidString
-        while source.contains(boundary) { boundary += "X" }
-        source = replacingMatches(
-            in: source,
-            pattern: #"(?i)</?(p|div|main|section|article|header|footer|nav|aside|h[1-6]|blockquote|pre|address|figure|figcaption|details|summary|fieldset|legend|dl|dt|dd|ul|ol|table|caption|form)\b[^>]*>"#,
-            with: boundary + boundary
-        )
-        source = replacingMatches(
-            in: source,
-            pattern: #"(?i)<(li|tr)\b[^>]*>"#,
-            with: ""
-        )
-        source = replacingMatches(
-            in: source,
-            pattern: #"(?i)</(li|tr)\s*>"#,
-            with: boundary
-        )
-        source = replacingMatches(
-            in: source,
-            pattern: #"(?i)<br\b[^>]*>"#,
-            with: boundary
-        )
-        source = replacingMatches(
-            in: source,
-            pattern: #"(?i)<hr\b[^>]*>"#,
-            with: boundary + boundary
-        )
-        source = replacingMatches(
-            in: source,
-            pattern: #"(?i)<(td|th)\b[^>]*>"#,
-            with: ""
-        )
-        source = replacingMatches(
-            in: source,
-            pattern: #"(?i)</(td|th)\s*>"#,
-            with: " "
-        )
-
-        guard let cleanedData = source.data(using: .utf8) else {
-            throw TextIngestionError.invalidRepresentation
-        }
-        let extracted: String
-        do {
-            extracted = try importer(cleanedData)
-        } catch {
-            let withoutTags = replacingMatches(
-                in: source,
-                pattern: #"(?s)<[^>]+>"#,
-                with: ""
-            )
-            extracted = decodeCommonHTMLEntities(in: withoutTags)
-        }
-        return (extracted.replacing(boundary, with: "\n"), codeCleanup.removedCodeBlocks)
-    }
-
-    private func removeHTMLCodeBlocks(from source: String) -> (text: String, removedCodeBlocks: Int) {
-        guard options.stripCodeBlocks,
-              let expression = try? NSRegularExpression(pattern: #"(?is)<pre\b[^>]*>.*?</pre\s*>"#) else {
-            return (source, 0)
-        }
-        let range = NSRange(source.startIndex..., in: source)
-        let count = expression.numberOfMatches(in: source, range: range)
-        let text = expression.stringByReplacingMatches(
-            in: source, range: range, withTemplate: "<br><br>"
-        )
-        return (text, count)
-    }
-
-    private static func readHTML(_ data: Data) throws -> String {
-        try NSAttributedString(
-            data: data,
-            options: [
-                .documentType: NSAttributedString.DocumentType.html,
-                .characterEncoding: String.Encoding.utf8.rawValue
-            ],
-            documentAttributes: nil
-        ).string
     }
 
     private func cleanRichText(_ data: Data) throws -> String {
@@ -385,7 +323,7 @@ struct TextParser: Sendable {
 
     private func closesFence(_ line: String, openedBy fence: String) -> Bool {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        return trimmed.count >= fence.count && trimmed.allSatisfy { $0 == fence.first }
+        return trimmed.utf8.count >= fence.utf8.count && trimmed.allSatisfy { $0 == fence.first }
     }
 
     private func normalize(_ input: String) -> String {
@@ -445,13 +383,9 @@ struct TextParser: Sendable {
 
     private func looksLikeMarkdown(_ text: String) -> Bool {
         text.range(
-            of: #"(?m)^(#{1,6}\s|[-*+]\s|>\s|```|~~~)|\[[^\]]+\]\([^)]+\)|\*[^*\n]+\*|(?<!\w)_{1,2}[^_\n]+_{1,2}(?!\w)|~~[^~\n]+~~|`[^`\n]+`"#,
+            of: #"(?m)^(#{1,6}\s|[-*+]\s|>\s|```|~~~)|\*[^*\n]+\*|(?<!\w)_{1,2}[^_\n]+_{1,2}(?!\w)|~~[^~\n]+~~|`[^`\n]+`"#,
             options: .regularExpression
-        ) != nil
-    }
-
-    private func removingMatches(in input: String, pattern: String) -> String {
-        replacingMatches(in: input, pattern: pattern, with: "")
+        ) != nil || markdownLabels(in: text) != nil
     }
 
     private func replacingMatches(
@@ -467,15 +401,5 @@ struct TextParser: Sendable {
             range: NSRange(input.startIndex..., in: input),
             withTemplate: template
         )
-    }
-
-    private func decodeCommonHTMLEntities(in input: String) -> String {
-        input
-            .replacing("&nbsp;", with: " ")
-            .replacing("&amp;", with: "&")
-            .replacing("&lt;", with: "<")
-            .replacing("&gt;", with: ">")
-            .replacing("&quot;", with: "\"")
-            .replacing("&#39;", with: "'")
     }
 }

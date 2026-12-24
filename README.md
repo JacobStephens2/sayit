@@ -63,6 +63,11 @@ Say It requires macOS 15 or later on an Apple silicon Mac.
 Both shortcuts can be changed in Settings. Say It queries the current selection
 or reads clipboard text only when you explicitly invoke the matching action.
 
+Say It checks each supplied representation before parsing, even with cleanup
+disabled. The limit is 1 MiB (1,048,576 bytes) per representation, measured in
+UTF-8 for plain text and Markdown and in original bytes for HTML and rich text.
+Cleaned text can contain up to 200,000 characters.
+
 ### Open the app window
 
 Open Say It from Spotlight, Finder, or the Dock to show its main window. The

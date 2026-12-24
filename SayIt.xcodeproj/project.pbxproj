@@ -234,6 +234,7 @@
 		741209B74AB521E4341DE52B /* ExportedFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB3A6AAC6675A003A0ACE47C /* ExportedFile.swift */; };
 		756BC6B21D45C8A1F3427BB7 /* VoiceProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D73865DB9F819F3EFC27B9 /* VoiceProfileStore.swift */; };
 		762E05D7E424AE87E3C963CF /* AgentTerminationMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03B1EF4D97DBD78DC6D028BE /* AgentTerminationMonitor.swift */; };
+		7B733787E50F4D94AB78534D /* HTMLTextExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 458674946F4C49ECA77C650B /* HTMLTextExtractor.swift */; };
 		76903DE1E3B650737C2E4C40 /* TextParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A6779E36EE1B11B74EFC4C4 /* TextParser.swift */; };
 		773D97FBBC1137FED7BFF3F9 /* AudioArchiveResult.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F5168863C71F245E6BAFF50 /* AudioArchiveResult.swift */; };
 		7782272A296C90DAF6E114E1 /* SelectionCaptureFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE4174D1D4EB7E48D19724DA /* SelectionCaptureFlow.swift */; };
@@ -1102,6 +1103,7 @@
 		85B2409CEE7E510324C9AEDC /* SpeechPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechPreviewView.swift; sourceTree = "<group>"; };
 		85B3DB81C1C87B0895285F71 /* KittenVoiceArchiveConverterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KittenVoiceArchiveConverterTests.swift; sourceTree = "<group>"; };
 		865674117507C40E65EA748E /* VoiceTuningEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceTuningEditor.swift; sourceTree = "<group>"; };
+		458674946F4C49ECA77C650B /* HTMLTextExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTMLTextExtractor.swift; sourceTree = "<group>"; };
 		8A6779E36EE1B11B74EFC4C4 /* TextParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextParser.swift; sourceTree = "<group>"; };
 		8A8F80F5D7F20A70547C1417 /* CleanupSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupSummary.swift; sourceTree = "<group>"; };
 		8C462F1A523FD96FFB614980 /* KittenVoiceArchiveConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KittenVoiceArchiveConverter.swift; sourceTree = "<group>"; };
@@ -2202,6 +2204,7 @@
 				E5F48BE0144116BFEF453925 /* TextCleaningOptions.swift */,
 				6E66744D40D68014ECE91FD4 /* TextIngesting.swift */,
 				714FE91E9E9B6DD5FD7EEA80 /* TextIngestionError.swift */,
+				458674946F4C49ECA77C650B /* HTMLTextExtractor.swift */,
 				8A6779E36EE1B11B74EFC4C4 /* TextParser.swift */,
 				2CE9FEAEE8B390CA9BE7F2E8 /* TextSourcePayload.swift */,
 				7CCC911D85E459D5331ED12B /* TriggerSource.swift */,
@@ -3170,6 +3173,7 @@
 				D0A6F295DD83D57D8F02F052 /* TextCleaningOptions.swift in Sources */,
 				D039C27B12FC10F17D34BFDB /* TextIngesting.swift in Sources */,
 				F1117CAFD7B8384CBDD42C9E /* TextIngestionError.swift in Sources */,
+				7B733787E50F4D94AB78534D /* HTMLTextExtractor.swift in Sources */,
 				76903DE1E3B650737C2E4C40 /* TextParser.swift in Sources */,
 				C43F98C9225BD0513539126A /* TextSourcePayload.swift in Sources */,
 				B1DA3D5F4400F8B175FD088D /* TriggerSource.swift in Sources */,
