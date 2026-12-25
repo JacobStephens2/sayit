@@ -4,6 +4,17 @@ import Foundation
 import SayItCore
 
 actor AudioArchive {
+    private static let recordingSuffix = ".m4a"
+    private static let stagingSuffix = ".partial.mp4"
+
+    static func recordingName(for id: UUID) -> String {
+        id.uuidString + recordingSuffix
+    }
+
+    static func isArchiveFile(_ name: String) -> Bool {
+        name.hasSuffix(recordingSuffix) || name.hasSuffix(stagingSuffix)
+    }
+
     private static let writeChunkFrameCount = 65_536
     private let directory: URL
 
@@ -46,10 +57,10 @@ actor AudioArchive {
         frameCount: Int64,
         writeAudio: (AVAudioFile) throws -> Void
     ) throws -> AudioArchiveResult {
-        let filename = "\(requestID.uuidString).m4a"
+        let filename = Self.recordingName(for: requestID)
         let url = directory.appending(path: filename)
         let m4aStagingURL = directory.appending(
-            path: "\(requestID.uuidString).partial.mp4"
+            path: requestID.uuidString + Self.stagingSuffix
         )
         let fileManager = FileManager.default
 

@@ -45,7 +45,7 @@ final class HistoryStore {
         )
         for file in files {
             let name = file.lastPathComponent
-            guard name.hasSuffix(".m4a") || name.hasSuffix(".partial.mp4"),
+            guard AudioArchive.isArchiveFile(name),
                   !referenced.contains(name),
                   let values = try? file.resourceValues(forKeys: keys),
                   values.isRegularFile == true, values.isSymbolicLink != true else { continue }
@@ -83,7 +83,7 @@ final class HistoryStore {
     ) throws {
         guard let item = try item(with: id) else {
             // The archive can finish after its generating row was removed.
-            if audioRelativePath == "\(id.uuidString).m4a" {
+            if audioRelativePath == AudioArchive.recordingName(for: id) {
                 try FileManager.default.removeItem(
                     at: directories.historyAudio.appending(path: audioRelativePath)
                 )
@@ -151,13 +151,16 @@ final class HistoryStore {
         try remove([item])
     }
 
-    func removeAll() throws {
-        try remove(context.fetch(FetchDescriptor<SpeechItem>()))
+    func removeAll(including activeJobID: UUID? = nil) throws {
+        try remove(context.fetch(FetchDescriptor<SpeechItem>()), including: activeJobID)
     }
 
-    private func remove(_ stored: [SpeechItem]) throws {
+    private func remove(_ stored: [SpeechItem], including activeJobID: UUID? = nil) throws {
+        var ids = Set(stored.map(\.id))
+        // A claimed job can still be parsing its input before begin creates a row.
+        if let activeJobID { ids.insert(activeJobID) }
+        if !ids.isEmpty { try onRemoval?(ids) }
         guard !stored.isEmpty else { return }
-        try onRemoval?(Set(stored.map(\.id)))
         for item in stored {
             if let relativePath = item.audioRelativePath {
                 let url = directories.historyAudio.appending(path: relativePath)

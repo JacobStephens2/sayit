@@ -55,19 +55,20 @@ final class SpeechQueue {
         submissionOrder.compactMap { records[$0]?.job }
     }
 
+    func keepsHistory(for id: UUID) -> Bool {
+        records[id]?.historyRemoved != true
+    }
+
     func removeHistoryText(for ids: Set<UUID>) throws {
-        var changed = false
         for id in ids {
             guard var record = records[id] else { continue }
             record.job.title = SpeechTitleGenerator.fallbackTitle
             record.job.errorMessage = nil
             record.historyRemoved = true
-            // After history begins, the running task already owns its input.
-            record.pending = nil
             records[id] = record
-            changed = true
         }
-        if changed { try saveJournal() }
+        // A journal unavailable during recovery can still contain older job titles.
+        try saveJournal()
     }
 
     func submit(_ submission: SpeechSubmission, title: String) -> SpeechJob {
@@ -108,7 +109,9 @@ final class SpeechQueue {
               var record = records[id],
               var pending = record.pending else { return nil }
 
-        record.job.title = cleaned.title
+        if !record.historyRemoved {
+            record.job.title = cleaned.title
+        }
         pending.cleanedText = cleaned
         record.pending = pending
         let needsConfirmation = cleaned.requiresLongTextConfirmation
@@ -330,7 +333,7 @@ final class SpeechQueue {
     private func saveJournal() throws {
         let journal = JobJournal(
             jobs: jobs,
-            pendingJobs: records.compactMapValues(\.pending),
+            pendingJobs: records.compactMapValues { $0.historyRemoved ? nil : $0.pending },
             queuedJobIDs: runnableIDs,
             activeJobID: claimedID
         )
