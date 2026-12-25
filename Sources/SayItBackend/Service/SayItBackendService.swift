@@ -178,6 +178,7 @@ public final class SayItBackendService: SayItService {
                 try? history.markIncomplete(id: id, state: .canceled)
             }
         }
+        history.onRemoval = speechQueue.removeHistoryText
         self.history = history
         self.voiceProfiles = voiceProfiles
         huggingFaceTokenStore = tokenStore
@@ -594,7 +595,7 @@ public final class SayItBackendService: SayItService {
             revision &+= 1
             return .accepted
         case .clearHistory:
-            try history.removeAll()
+            try history.removeAll(including: speechQueue.activeJobID)
             historyRevision &+= 1
             revision &+= 1
             return .accepted
@@ -1715,7 +1716,7 @@ public final class SayItBackendService: SayItService {
             source: submission.source.triggerSource
         )
         activeRequest = request
-        if submission.source != .preview {
+        if submission.source != .preview && speechQueue.keepsHistory(for: id) {
             try history.begin(request)
             historyRevision &+= 1
         }
@@ -1833,7 +1834,7 @@ public final class SayItBackendService: SayItService {
                 statusText = "Playing"
                 updateJob(request.id, state: .playing, progress: playbackProgress)
             }
-            if request.source != .preview {
+            if request.source != .preview && speechQueue.keepsHistory(for: request.id) {
                 try await archiveCompletedRequest(request)
             }
             activeRequest = nil

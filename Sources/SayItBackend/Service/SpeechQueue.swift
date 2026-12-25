@@ -31,6 +31,7 @@ final class SpeechQueue {
     private struct Record {
         var job: SpeechJob
         var pending: PendingSpeechJob?
+        var historyRemoved = false
     }
 
     private static let terminalHistoryLimit = 500
@@ -52,6 +53,22 @@ final class SpeechQueue {
 
     var jobs: [SpeechJob] {
         submissionOrder.compactMap { records[$0]?.job }
+    }
+
+    func keepsHistory(for id: UUID) -> Bool {
+        records[id]?.historyRemoved != true
+    }
+
+    func removeHistoryText(for ids: Set<UUID>) throws {
+        for id in ids {
+            guard var record = records[id] else { continue }
+            record.job.title = SpeechTitleGenerator.fallbackTitle
+            record.job.errorMessage = nil
+            record.historyRemoved = true
+            records[id] = record
+        }
+        // A journal unavailable during recovery can still contain older job titles.
+        try saveJournal()
     }
 
     func submit(_ submission: SpeechSubmission, title: String) -> SpeechJob {
@@ -92,7 +109,9 @@ final class SpeechQueue {
               var record = records[id],
               var pending = record.pending else { return nil }
 
-        record.job.title = cleaned.title
+        if !record.historyRemoved {
+            record.job.title = cleaned.title
+        }
         pending.cleanedText = cleaned
         record.pending = pending
         let needsConfirmation = cleaned.requiresLongTextConfirmation
@@ -247,7 +266,7 @@ final class SpeechQueue {
         case .failed(let code, let message):
             job.state = .failed
             job.errorCode = code
-            job.errorMessage = message
+            job.errorMessage = record.historyRemoved ? nil : message
         }
         job.finishedAt = .now
         records[job.id] = Record(job: job, pending: nil)
@@ -304,16 +323,20 @@ final class SpeechQueue {
     }
 
     private func checkpoint() {
-        let journal = JobJournal(
-            jobs: jobs,
-            pendingJobs: records.compactMapValues(\.pending),
-            queuedJobIDs: runnableIDs,
-            activeJobID: claimedID
-        )
         do {
-            try journalStore.save(journal)
+            try saveJournal()
         } catch {
             logger.error("Speech job journal could not be saved")
         }
+    }
+
+    private func saveJournal() throws {
+        let journal = JobJournal(
+            jobs: jobs,
+            pendingJobs: records.compactMapValues { $0.historyRemoved ? nil : $0.pending },
+            queuedJobIDs: runnableIDs,
+            activeJobID: claimedID
+        )
+        try journalStore.save(journal)
     }
 }

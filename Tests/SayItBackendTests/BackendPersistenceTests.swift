@@ -165,6 +165,10 @@ struct BackendPersistenceTests {
     }
 }
 
+func jobJournalText(in directory: URL) throws -> String {
+    try String(contentsOf: directory.appending(path: "Speech Jobs.json"), encoding: .utf8)
+}
+
 struct TemporaryBackendFixture {
     let root: URL
     let directories: AppDirectories
