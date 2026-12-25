@@ -12,6 +12,7 @@ final class HistoryStore {
     private let context: ModelContext
     private let directories: AppDirectories
     private let titleGenerator = SpeechTitleGenerator()
+    @ObservationIgnored var onRemoval: (@MainActor (Set<UUID>) throws -> Void)?
     private(set) var items: [HistoryItemSnapshot] = []
 
     init(directories: AppDirectories) throws {
@@ -28,6 +29,28 @@ final class HistoryStore {
         context = ModelContext(container)
         context.autosaveEnabled = false
         try reload()
+        try removeUnreferencedAudio()
+    }
+
+    private func removeUnreferencedAudio() throws {
+        // The visible history is limited to 500 items. Older recordings can still be pinned.
+        var descriptor = FetchDescriptor<SpeechItem>()
+        descriptor.propertiesToFetch = [\.audioRelativePath]
+        let stored = try context.fetch(descriptor)
+        let referenced = Set(stored.compactMap(\.audioRelativePath))
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directories.historyAudio,
+            includingPropertiesForKeys: Array(keys)
+        )
+        for file in files {
+            let name = file.lastPathComponent
+            guard name.hasSuffix(".m4a") || name.hasSuffix(".partial.mp4"),
+                  !referenced.contains(name),
+                  let values = try? file.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     func begin(_ request: SpeechRequest) throws {
@@ -58,7 +81,15 @@ final class HistoryStore {
         audioByteCount: Int64,
         spokenChunks: [PlaybackTextChunk] = []
     ) throws {
-        guard let item = try item(with: id) else { return }
+        guard let item = try item(with: id) else {
+            // The archive can finish after its generating row was removed.
+            if audioRelativePath == "\(id.uuidString).m4a" {
+                try FileManager.default.removeItem(
+                    at: directories.historyAudio.appending(path: audioRelativePath)
+                )
+            }
+            return
+        }
         item.playbackTimingData = try JSONEncoder().encode(spokenChunks)
         item.duration = duration
         item.audioRelativePath = audioRelativePath
@@ -117,24 +148,25 @@ final class HistoryStore {
 
     func remove(id: UUID) throws {
         guard let item = try item(with: id) else { return }
-        if let relativePath = item.audioRelativePath {
-            try? FileManager.default.removeItem(
-                at: directories.historyAudio.appending(path: relativePath)
-            )
-        }
-        context.delete(item)
-        try context.save()
-        try reload()
+        try remove([item])
     }
 
     func removeAll() throws {
-        let descriptor = FetchDescriptor<SpeechItem>()
-        for item in try context.fetch(descriptor) {
+        try remove(context.fetch(FetchDescriptor<SpeechItem>()))
+    }
+
+    private func remove(_ stored: [SpeechItem]) throws {
+        guard !stored.isEmpty else { return }
+        try onRemoval?(Set(stored.map(\.id)))
+        for item in stored {
             if let relativePath = item.audioRelativePath {
-                try? FileManager.default.removeItem(
-                    at: directories.historyAudio.appending(path: relativePath)
-                )
+                let url = directories.historyAudio.appending(path: relativePath)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
             }
+        }
+        for item in stored {
             context.delete(item)
         }
         try context.save()
@@ -157,9 +189,7 @@ final class HistoryStore {
             period: period,
             quotaBytes: quotaBytes
         )
-        for id in identifiers {
-            try remove(id: id)
-        }
+        try remove(stored.filter { identifiers.contains($0.id) })
     }
 
     func audioURL(for snapshot: HistoryItemSnapshot) -> URL? {

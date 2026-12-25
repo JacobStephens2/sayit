@@ -178,6 +178,7 @@ public final class SayItBackendService: SayItService {
                 try? history.markIncomplete(id: id, state: .canceled)
             }
         }
+        history.onRemoval = speechQueue.removeHistoryText
         self.history = history
         self.voiceProfiles = voiceProfiles
         huggingFaceTokenStore = tokenStore

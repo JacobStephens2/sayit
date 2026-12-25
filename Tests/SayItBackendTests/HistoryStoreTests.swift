@@ -8,6 +8,87 @@ import Testing
 @Suite("Backend history storage", .serialized)
 @MainActor
 struct HistoryStoreTests {
+    @Test("Retention clears active job text immediately and preserves waiting work")
+    func retentionDuringGeneration() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let directory = fixture.directories.applicationSupport
+        let journal = JobJournalStore(directory: directory)
+        let queue = SpeechQueue(journalStore: journal) { _ in }
+        let store = try HistoryStore(directories: fixture.directories)
+        store.onRemoval = queue.removeHistoryText
+        let sample = "Yellow saucer"
+        let job = queue.submit(SpeechSubmission(text: sample, source: .frontend), title: sample)
+        #expect(queue.claimNext()?.id == job.id)
+        let request = try makeRequest(
+            id: job.id, text: sample, title: sample,
+            createdAt: .now.addingTimeInterval(-100 * 24 * 60 * 60)
+        )
+        #expect(queue.recordCleanedText(request.cleanedText, for: job.id) == .ready)
+        try store.begin(request)
+        let waiting = queue.submit(
+            SpeechSubmission(text: "Waiting", source: .frontend), title: "Waiting"
+        )
+
+        try store.enforceRetention(period: .thirtyDays, quotaBytes: .max)
+
+        let file = directory.appending(path: "Speech Jobs.json")
+        let active = try String(contentsOf: file, encoding: .utf8)
+        #expect(!active.contains(sample))
+        #expect(!queue.jobs.contains { $0.title.contains(sample) })
+        #expect(queue.finishActive(job.id, as: .failed(code: "sample.failed", message: sample)))
+        #expect(queue.jobs.first(where: { $0.id == job.id })?.errorMessage == nil)
+        #expect(queue.claimNext()?.id == waiting.id)
+        let finished = try String(contentsOf: file, encoding: .utf8)
+        #expect(!finished.contains(sample))
+        #expect(finished.contains("Waiting"))
+    }
+
+    @Test("Startup removes unreferenced recordings and staging files while keeping saved audio")
+    func startupAudioCleanup() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = try HistoryStore(directories: fixture.directories)
+        let request = try makeRequest(text: "Saved sample", title: "Saved sample")
+        try store.begin(request)
+        let directory = fixture.directories.historyAudio
+        let saved = directory.appending(path: "\(request.id.uuidString).m4a")
+        let orphan = directory.appending(path: "\(UUID().uuidString).m4a")
+        let staging = directory.appending(path: "\(UUID().uuidString).partial.mp4")
+        let other = directory.appending(path: "notes.txt")
+        for url in [saved, orphan, staging, other] {
+            try Data([1]).write(to: url)
+        }
+        try store.complete(
+            id: request.id, duration: 1, audioRelativePath: saved.lastPathComponent, audioByteCount: 1
+        )
+
+        _ = try HistoryStore(directories: fixture.directories)
+
+        #expect(FileManager.default.fileExists(atPath: saved.path))
+        #expect(FileManager.default.fileExists(atPath: other.path))
+        #expect(!FileManager.default.fileExists(atPath: orphan.path))
+        #expect(!FileManager.default.fileExists(atPath: staging.path))
+    }
+
+    @Test("Clearing generating history discards audio delivered after the clear")
+    func clearDuringGeneration() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = try HistoryStore(directories: fixture.directories)
+        let request = try makeRequest(text: "Blue teapot", title: "Blue teapot")
+        try store.begin(request)
+        try store.removeAll()
+
+        let path = "\(request.id.uuidString).m4a"
+        let url = fixture.directories.historyAudio.appending(path: path)
+        try Data([1]).write(to: url)
+        try store.complete(id: request.id, duration: 1, audioRelativePath: path, audioByteCount: 1)
+
+        #expect(store.items.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
     @Test("Corrupt and out-of-bounds history timing safely falls back to unaligned replay")
     func corruptTiming() throws {
         let fixture = try TemporaryBackendFixture(prefix: "SayItTimingTests")
@@ -177,6 +258,7 @@ struct HistoryStoreTests {
     }
 
     private func makeRequest(
+        id: UUID = UUID(),
         text: String,
         title: String,
         createdAt: Date = .now
@@ -185,6 +267,7 @@ struct HistoryStoreTests {
             ModelCatalogLoader().bundledCatalog().models.first
         )
         return SpeechRequest(
+            id: id,
             cleanedText: CleanedText(
                 text: text,
                 title: title,

@@ -8,6 +8,49 @@ import Testing
 @Suite("Backend service commands", .serialized)
 @MainActor
 struct BackendServiceCommandTests {
+    @Test("Deleting and clearing history removes matching titles from jobs and the journal")
+    func removedHistoryJobTitles() async throws {
+        let fixture = try ServiceFixture(extraHistory: [
+            ("Blue teapot", "Blue teapot", false),
+            ("Green cup", "Green cup", false)
+        ])
+        defer { fixture.remove() }
+        let directory = fixture.directories.applicationSupport
+        let journal = JobJournalStore(directory: directory)
+        let first = fixture.extraHistoryItems[0].id
+        let second = fixture.extraHistoryItems[1].id
+        try journal.save(JobJournal(
+            jobs: [
+                SpeechJob(id: first, source: .frontend, title: "Blue teapot", state: .completed),
+                SpeechJob(id: second, source: .frontend, title: "Green cup", state: .completed)
+            ],
+            pendingJobs: [:], queuedJobIDs: [], activeJobID: nil
+        ))
+        let service = try SayItBackendService(
+            directories: fixture.directories,
+            playback: PlaybackControllerFixture().controller,
+            synthesizer: DeterministicSynthesizer()
+        )
+        await service.start()
+        let original = try jobList(await service.handle(.init(command: .jobs)))
+        #expect(original.contains { $0.id == first && $0.title == "Blue teapot" })
+        let file = directory.appending(path: "Speech Jobs.json")
+        #expect(isAccepted(await service.handle(.init(command: .deleteHistory(first)))))
+        let remaining = try jobList(await service.handle(.init(command: .jobs)))
+        #expect(!remaining.contains { $0.title.contains("Blue teapot") })
+        #expect(remaining.contains { $0.id == second && $0.title == "Green cup" })
+        let afterDelete = try String(contentsOf: file, encoding: .utf8)
+        #expect(!afterDelete.contains("Blue teapot"))
+        #expect(afterDelete.contains("Green cup"))
+
+        #expect(isAccepted(await service.handle(.init(command: .clearHistory))))
+        let cleared = try jobList(await service.handle(.init(command: .jobs)))
+        #expect(!cleared.contains { $0.title.contains("Green cup") })
+        let afterClear = try String(contentsOf: file, encoding: .utf8)
+        #expect(!afterClear.contains("Green cup"))
+        await service.shutdown()
+    }
+
     @Test("Replaying history restores saved audio boundaries and supports legacy recordings")
     func historyRestoresTiming() async throws {
         for includesTiming in [false, true] {

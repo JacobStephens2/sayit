@@ -31,6 +31,7 @@ final class SpeechQueue {
     private struct Record {
         var job: SpeechJob
         var pending: PendingSpeechJob?
+        var historyRemoved = false
     }
 
     private static let terminalHistoryLimit = 500
@@ -52,6 +53,21 @@ final class SpeechQueue {
 
     var jobs: [SpeechJob] {
         submissionOrder.compactMap { records[$0]?.job }
+    }
+
+    func removeHistoryText(for ids: Set<UUID>) throws {
+        var changed = false
+        for id in ids {
+            guard var record = records[id] else { continue }
+            record.job.title = SpeechTitleGenerator.fallbackTitle
+            record.job.errorMessage = nil
+            record.historyRemoved = true
+            // After history begins, the running task already owns its input.
+            record.pending = nil
+            records[id] = record
+            changed = true
+        }
+        if changed { try saveJournal() }
     }
 
     func submit(_ submission: SpeechSubmission, title: String) -> SpeechJob {
@@ -247,7 +263,7 @@ final class SpeechQueue {
         case .failed(let code, let message):
             job.state = .failed
             job.errorCode = code
-            job.errorMessage = message
+            job.errorMessage = record.historyRemoved ? nil : message
         }
         job.finishedAt = .now
         records[job.id] = Record(job: job, pending: nil)
@@ -304,16 +320,20 @@ final class SpeechQueue {
     }
 
     private func checkpoint() {
+        do {
+            try saveJournal()
+        } catch {
+            logger.error("Speech job journal could not be saved")
+        }
+    }
+
+    private func saveJournal() throws {
         let journal = JobJournal(
             jobs: jobs,
             pendingJobs: records.compactMapValues(\.pending),
             queuedJobIDs: runnableIDs,
             activeJobID: claimedID
         )
-        do {
-            try journalStore.save(journal)
-        } catch {
-            logger.error("Speech job journal could not be saved")
-        }
+        try journalStore.save(journal)
     }
 }
