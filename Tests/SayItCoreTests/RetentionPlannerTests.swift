@@ -4,6 +4,26 @@ import Testing
 
 @Suite("History retention")
 struct RetentionPlannerTests {
+    @Test("An invalid quota cannot remove history", arguments: [Int64.min, -1, 0])
+    func invalidQuotaPreservesHistory(quota: Int64) {
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let item = RetentionCandidate(
+            id: UUID(),
+            updatedAt: now,
+            audioByteCount: 1,
+            isPinned: false
+        )
+
+        let removals = RetentionPlanner().identifiersToRemove(
+            from: [item],
+            period: .forever,
+            quotaBytes: quota,
+            now: now
+        )
+
+        #expect(removals.isEmpty)
+    }
+
     @Test("Age and quota remove oldest unpinned audio")
     func removesOldUnpinnedItems() {
         let now = Date(timeIntervalSince1970: 2_000_000)

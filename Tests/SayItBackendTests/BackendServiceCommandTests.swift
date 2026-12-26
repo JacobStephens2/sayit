@@ -1074,6 +1074,15 @@ struct BackendServiceCommandTests {
         value.modelUnloadDelaySeconds = 29
         invalidCases.append((value, "settings.invalid_unload_delay"))
         value = original
+        value.rewindInterval = -1
+        invalidCases.append((value, "settings.invalid_skip_interval"))
+        value = original
+        value.forwardInterval = 61
+        invalidCases.append((value, "settings.invalid_skip_interval"))
+        value = original
+        value.historyQuotaBytes = 0
+        invalidCases.append((value, "settings.invalid_history_quota"))
+        value = original
         value.httpPort = 1_023
         invalidCases.append((value, "settings.invalid_http_port"))
 

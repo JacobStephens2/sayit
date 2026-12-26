@@ -2836,13 +2836,7 @@ public final class SayItBackendService: SayItService {
                 message: "Block and paragraph delays are outside the supported range."
             )
         }
-        guard settings.modelUnloadDelaySeconds == 0
-                || settings.modelUnloadDelaySeconds >= 30 else {
-            throw ServiceFailure(
-                code: "settings.invalid_unload_delay",
-                message: "Model unload delay must be at least 30 seconds, or off."
-            )
-        }
+        try settings.validateRanges()
         if settings.activeModelID != previousModelID {
             try await enqueueModelTransition(
                 to: requestedModelID,

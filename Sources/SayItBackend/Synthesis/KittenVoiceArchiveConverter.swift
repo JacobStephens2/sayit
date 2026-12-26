@@ -68,11 +68,11 @@ enum KittenVoiceArchiveConverter {
         var offset = 0
         var arrays: [String: MLXArray] = [:]
 
-        while offset + 4 <= archive.count {
+        while archive.count - offset >= 4 {
             guard try readUInt32(archive, at: offset) == localFileSignature else {
                 break
             }
-            guard offset + 30 <= archive.count else {
+            guard archive.count - offset >= 30 else {
                 throw ArchiveError.corruptArchive
             }
 
@@ -83,13 +83,16 @@ enum KittenVoiceArchiveConverter {
             let nameLength = Int(try readUInt16(archive, at: offset + 26))
             let extraLength = Int(try readUInt16(archive, at: offset + 28))
             let nameStart = offset + 30
+            guard nameLength <= archive.count - nameStart,
+                  extraLength <= archive.count - nameStart - nameLength else {
+                throw ArchiveError.corruptArchive
+            }
             let extraStart = nameStart + nameLength
             let dataStart = extraStart + extraLength
-            guard dataStart <= archive.count,
-                  let name = String(
-                      data: archive[nameStart..<extraStart],
-                      encoding: .utf8
-                  ) else {
+            guard let name = String(
+                data: archive[nameStart..<extraStart],
+                encoding: .utf8
+            ) else {
                 throw ArchiveError.corruptArchive
             }
 
@@ -102,14 +105,13 @@ enum KittenVoiceArchiveConverter {
                 uncompressed32: uncompressed32,
                 extra: archive[extraStart..<dataStart]
             )
-            guard sizes.compressed == sizes.uncompressed,
-                  sizes.compressed <= UInt64(Int.max) else {
+            guard sizes.compressed == sizes.uncompressed else {
                 throw ArchiveError.unsupportedArchive
             }
-            let dataEnd = dataStart + Int(sizes.compressed)
-            guard dataEnd <= archive.count else {
+            guard sizes.compressed <= UInt64(archive.count - dataStart) else {
                 throw ArchiveError.corruptArchive
             }
+            let dataEnd = dataStart + Int(sizes.compressed)
 
             let filename = URL(fileURLWithPath: name).lastPathComponent
             if filename.hasSuffix(".npy"), filename == name {
@@ -148,6 +150,11 @@ enum KittenVoiceArchiveConverter {
                 throw ArchiveError.corruptArchive
             }
             if identifier == 0x0001 {
+                let requiredSize = (uncompressed32 == sentinel ? 8 : 0)
+                    + (compressed32 == sentinel ? 8 : 0)
+                guard size >= requiredSize else {
+                    throw ArchiveError.corruptArchive
+                }
                 var cursor = payload
                 if uncompressed32 == sentinel {
                     uncompressed = try readUInt64(data, at: cursor)

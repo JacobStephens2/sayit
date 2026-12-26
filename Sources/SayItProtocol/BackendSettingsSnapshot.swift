@@ -1,6 +1,59 @@
 import Foundation
 
 public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
+    // Only disk reads may recover individual fields. Wire updates must fail as a unit.
+    public static let loadingStoredSettings = CodingUserInfoKey(
+        rawValue: "SayIt.loadingStoredSettings"
+    )!
+    public static let skipIntervalSeconds = 1.0...60.0
+    public static let unloadDelaySeconds = 30.0...3_600.0
+    public static let historyQuotaRange: ClosedRange<Int64> = 1...Int64.max
+
+    public static func supportsUnloadDelay(_ seconds: Double) -> Bool {
+        seconds == 0 || unloadDelaySeconds.contains(seconds)
+    }
+
+    public func restoringInvalidRanges() -> Self {
+        var restored = self
+        let defaults = Self()
+        if !Self.skipIntervalSeconds.contains(rewindInterval) {
+            restored.rewindInterval = defaults.rewindInterval
+        }
+        if !Self.skipIntervalSeconds.contains(forwardInterval) {
+            restored.forwardInterval = defaults.forwardInterval
+        }
+        if !Self.supportsUnloadDelay(modelUnloadDelaySeconds) {
+            restored.modelUnloadDelaySeconds = defaults.modelUnloadDelaySeconds
+        }
+        if !Self.historyQuotaRange.contains(historyQuotaBytes) {
+            // Applying the default quota could evict existing recordings.
+            restored.historyQuotaBytes = .max
+        }
+        return restored
+    }
+
+    public func validateRanges() throws {
+        guard Self.skipIntervalSeconds.contains(rewindInterval),
+              Self.skipIntervalSeconds.contains(forwardInterval) else {
+            throw ServiceFailure(
+                code: "settings.invalid_skip_interval",
+                message: "Rewind and forward intervals must be between 1 and 60 seconds."
+            )
+        }
+        guard Self.supportsUnloadDelay(modelUnloadDelaySeconds) else {
+            throw ServiceFailure(
+                code: "settings.invalid_unload_delay",
+                message: "Model unload delay must be 30 to 3600 seconds, or off."
+            )
+        }
+        guard Self.historyQuotaRange.contains(historyQuotaBytes) else {
+            throw ServiceFailure(
+                code: "settings.invalid_history_quota",
+                message: "The history quota must be at least one byte."
+            )
+        }
+    }
+
     public var activeModelID: String
     public var activeVoice: String
     public var voiceSelections: [String: VoiceSelection]
@@ -112,6 +165,19 @@ public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = Self()
+        let loading = decoder.userInfo[Self.loadingStoredSettings] as? Bool == true
+        func number<T: Decodable>(
+            _ key: CodingKeys,
+            default fallback: T,
+            invalid: T? = nil
+        ) throws -> T {
+            guard container.contains(key) else { return fallback }
+            if loading {
+                return (try? container.decode(T.self, forKey: key)) ?? invalid ?? fallback
+            }
+            return try container.decode(T.self, forKey: key)
+        }
         activeModelID = try container.decodeIfPresent(
             String.self,
             forKey: .activeModelID
@@ -147,14 +213,8 @@ public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
             Double.self,
             forKey: .volume
         ) ?? 1
-        rewindInterval = try container.decodeIfPresent(
-            Double.self,
-            forKey: .rewindInterval
-        ) ?? 15
-        forwardInterval = try container.decodeIfPresent(
-            Double.self,
-            forKey: .forwardInterval
-        ) ?? 30
+        rewindInterval = try number(.rewindInterval, default: defaults.rewindInterval)
+        forwardInterval = try number(.forwardInterval, default: defaults.forwardInterval)
         showNowPlayingTitles = try container.decodeIfPresent(
             Bool.self,
             forKey: .showNowPlayingTitles
@@ -163,10 +223,11 @@ public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
             String.self,
             forKey: .retentionPeriod
         ) ?? "thirtyDays"
-        historyQuotaBytes = try container.decodeIfPresent(
-            Int64.self,
-            forKey: .historyQuotaBytes
-        ) ?? 2 * 1_024 * 1_024 * 1_024
+        historyQuotaBytes = try number(
+            .historyQuotaBytes,
+            default: defaults.historyQuotaBytes,
+            invalid: .max
+        )
         httpEnabled = try container.decodeIfPresent(
             Bool.self,
             forKey: .httpEnabled
@@ -187,10 +248,10 @@ public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
             Double.self,
             forKey: .paragraphPauseSeconds
         ) ?? 0.18
-        modelUnloadDelaySeconds = try container.decodeIfPresent(
-            Double.self,
-            forKey: .modelUnloadDelaySeconds
-        ) ?? 600
+        modelUnloadDelaySeconds = try number(
+            .modelUnloadDelaySeconds,
+            default: defaults.modelUnloadDelaySeconds
+        )
         textCleaningEnabled = try container.decodeIfPresent(
             Bool.self,
             forKey: .textCleaningEnabled
