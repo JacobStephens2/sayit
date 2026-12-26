@@ -102,7 +102,7 @@ struct SynthesisEngineTests {
             audio.allSatisfy { $0.samples.allSatisfy(\.isFinite) }
         )
         #expect(audio.filter { $0.index == 0 }
-            .allSatisfy(\.startsParagraph))
+            .allSatisfy { $0.startsParagraph })
         #expect(audio.filter { $0.index == 1 }
             .allSatisfy { !$0.startsParagraph })
 
@@ -486,7 +486,7 @@ struct SynthesisEngineTests {
         #expect(outcome.error == nil)
         #expect(
             startedChunks(outcome.events)
-                .allSatisfy(\.startsParagraph)
+                .allSatisfy { $0.startsParagraph }
         )
         let audio = audioChunks(outcome.events)
         let firstParagraphAudio = audio.filter { $0.index == 0 }
@@ -860,7 +860,7 @@ struct SynthesisEngineTests {
         #expect(call.referenceTranscript == "Reference words.")
         let decoded = try #require(call.referenceSamples)
         #expect(decoded.count == 800)
-        #expect(decoded.allSatisfy(\.isFinite))
+        #expect(decoded.allSatisfy { $0.isFinite })
         #expect((decoded.map { abs($0) }.max() ?? 0) > 0.1)
     }
 
@@ -1003,7 +1003,7 @@ struct SynthesisEngineTests {
         #expect(call.referenceTranscript == "Reference words.")
         let decoded = try #require(call.referenceSamples)
         #expect(decoded.count == 800)
-        #expect(decoded.allSatisfy(\.isFinite))
+        #expect(decoded.allSatisfy { $0.isFinite })
         #expect((decoded.map { abs($0) }.max() ?? 0) > 0.1)
         #expect(call.allowTuningSelectedGeneration == true)
     }
