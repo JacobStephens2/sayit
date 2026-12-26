@@ -6,6 +6,41 @@ import Testing
 
 @Suite("App settings")
 struct AppSettingsTests {
+    @Test("Invalid local preferences are repaired on load and refused on change")
+    @MainActor
+    func protectsPlaybackAndHistoryPreferences() throws {
+        let suiteName = "SayItTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(Double.infinity, forKey: "rewindInterval")
+        defaults.set(-10.0, forKey: "forwardInterval")
+        defaults.set(-1, forKey: "historyQuota")
+        defaults.set(Double.nan, forKey: "modelUnloadDelaySeconds")
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.rewindInterval == 15)
+        #expect(settings.forwardInterval == 30)
+        #expect(settings.historyQuotaBytes == Int64.max)
+        #expect(settings.modelUnloadDelaySeconds == 600)
+
+        settings.rewindInterval = 7
+        settings.forwardInterval = 42
+        settings.historyQuotaBytes = 123
+        settings.modelUnloadDelaySeconds = 0
+        var changes = 0
+        settings.onBackendChange = { changes += 1 }
+        settings.rewindInterval = .nan
+        settings.forwardInterval = 61
+        settings.historyQuotaBytes = 0
+        settings.modelUnloadDelaySeconds = .infinity
+        #expect(changes == 0)
+        #expect(settings.rewindInterval == 7)
+        #expect(settings.forwardInterval == 42)
+        #expect(settings.historyQuotaBytes == 123)
+        #expect(settings.modelUnloadDelaySeconds == 0)
+        #expect(AppSettings(defaults: defaults).backendSnapshot() == settings.backendSnapshot())
+    }
+
     @Test("Clipboard and selection shortcuts have distinct defaults")
     @MainActor
     func shortcutDefaultsAreDistinct() throws {

@@ -9,6 +9,7 @@ public struct RetentionPlanner: Sendable {
         quotaBytes: Int64,
         now: Date = .now
     ) -> Set<UUID> {
+        guard quotaBytes > 0 else { return [] }
         let unpinned = candidates.filter { !$0.isPinned }
         var removals: Set<UUID> = []
 

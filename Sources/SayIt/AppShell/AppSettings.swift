@@ -113,15 +113,23 @@ final class AppSettings {
             notifyBackendChange()
         }
     }
+    private var storedRewind: Double
     var rewindInterval: Double {
-        didSet {
-            defaults.set(rewindInterval, forKey: Key.rewindInterval)
+        get { storedRewind }
+        set {
+            guard BackendSettingsSnapshot.skipIntervalSeconds.contains(newValue) else { return }
+            storedRewind = newValue
+            defaults.set(newValue, forKey: Key.rewindInterval)
             notifyBackendChange()
         }
     }
+    private var storedForward: Double
     var forwardInterval: Double {
-        didSet {
-            defaults.set(forwardInterval, forKey: Key.forwardInterval)
+        get { storedForward }
+        set {
+            guard BackendSettingsSnapshot.skipIntervalSeconds.contains(newValue) else { return }
+            storedForward = newValue
+            defaults.set(newValue, forKey: Key.forwardInterval)
             notifyBackendChange()
         }
     }
@@ -137,9 +145,13 @@ final class AppSettings {
             notifyBackendChange()
         }
     }
+    private var storedHistoryQuota: Int64
     var historyQuotaBytes: Int64 {
-        didSet {
-            defaults.set(historyQuotaBytes, forKey: Key.historyQuota)
+        get { storedHistoryQuota }
+        set {
+            guard BackendSettingsSnapshot.historyQuotaRange.contains(newValue) else { return }
+            storedHistoryQuota = newValue
+            defaults.set(newValue, forKey: Key.historyQuota)
             notifyBackendChange()
         }
     }
@@ -202,12 +214,13 @@ final class AppSettings {
             notifyBackendChange()
         }
     }
+    private var storedUnloadDelay: Double
     var modelUnloadDelaySeconds: Double {
-        didSet {
-            defaults.set(
-                modelUnloadDelaySeconds,
-                forKey: Key.modelUnloadDelaySeconds
-            )
+        get { storedUnloadDelay }
+        set {
+            guard BackendSettingsSnapshot.supportsUnloadDelay(newValue) else { return }
+            storedUnloadDelay = newValue
+            defaults.set(newValue, forKey: Key.modelUnloadDelaySeconds)
             notifyBackendChange()
         }
     }
@@ -303,16 +316,24 @@ final class AppSettings {
         volume = defaults.object(forKey: Key.volume) == nil
             ? 1
             : defaults.double(forKey: Key.volume)
-        let storedRewind = defaults.double(forKey: Key.rewindInterval)
-        rewindInterval = storedRewind == 0 ? 15 : storedRewind
-        let storedForward = defaults.double(forKey: Key.forwardInterval)
-        forwardInterval = storedForward == 0 ? 30 : storedForward
+        let storedQuota = defaults.object(forKey: Key.historyQuota)
+        let quota = (storedQuota as? NSNumber).flatMap { Int64(exactly: $0) }
+        let initial = BackendSettingsSnapshot()
+        let restored = BackendSettingsSnapshot(
+            rewindInterval: defaults.double(forKey: Key.rewindInterval),
+            forwardInterval: defaults.double(forKey: Key.forwardInterval),
+            historyQuotaBytes: storedQuota == nil ? initial.historyQuotaBytes : quota ?? .max,
+            modelUnloadDelaySeconds: defaults.object(
+                forKey: Key.modelUnloadDelaySeconds
+            ) as? Double ?? initial.modelUnloadDelaySeconds
+        ).restoringInvalidRanges()
+        storedRewind = restored.rewindInterval
+        storedForward = restored.forwardInterval
         showNowPlayingTitles = defaults.bool(forKey: Key.showNowPlayingTitles)
         retentionPeriod = RetentionPeriod(
             rawValue: defaults.string(forKey: Key.retentionPeriod) ?? ""
         ) ?? .thirtyDays
-        let storedQuota = defaults.object(forKey: Key.historyQuota) as? Int64
-        historyQuotaBytes = storedQuota ?? 2 * 1_024 * 1_024 * 1_024
+        storedHistoryQuota = restored.historyQuotaBytes
         checkForUpdates = defaults.object(forKey: Key.checkForUpdates) == nil
             ? true
             : defaults.bool(forKey: Key.checkForUpdates)
@@ -351,10 +372,7 @@ final class AppSettings {
             forKey: Key.paragraphPauseSeconds
         ) as? Double
         paragraphPauseSeconds = storedParagraphPause ?? 0.18
-        let storedUnloadDelay = defaults.object(
-            forKey: Key.modelUnloadDelaySeconds
-        ) as? Double
-        modelUnloadDelaySeconds = storedUnloadDelay ?? 600
+        storedUnloadDelay = restored.modelUnloadDelaySeconds
         showLyricsBlockSeparators = defaults.bool(
             forKey: Key.showLyricsBlockSeparators
         )

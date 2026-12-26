@@ -80,6 +80,18 @@ The menu-bar **Settings…** button and **Command–comma** open the same window
 Local builds are named **Say It Local** and keep their settings and model
 library separate from the official app.
 
+### Settings limits
+
+Rewind and forward each accept 1–60 seconds. The model unload delay accepts
+30–3,600 seconds, or 0 to keep the model loaded. All three require finite
+numbers. The history audio quota accepts whole bytes from 1 through
+9,223,372,036,854,775,807 (the maximum signed 64-bit integer).
+
+Say It rejects an update if any of these values is invalid. On startup, it
+restores invalid intervals to 15 seconds for rewind, 30 seconds for forward
+and 600 seconds for model unload. An invalid stored quota disables size-based
+removal by using the maximum quota. The selected history age limit still applies.
+
 ### Terminal
 
 The app includes a `sayit` CLI for speech, playback, models, voices, and

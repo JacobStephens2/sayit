@@ -4,6 +4,52 @@ import Testing
 
 @Suite("Kitten voice archive conversion", .serialized)
 struct KittenVoiceArchiveConverterTests {
+    private func expectCorruptArchive(_ archive: Data) throws {
+        let directory = FileManager.default.temporaryDirectory.appending(
+            path: "SayItKittenVoices-\(UUID().uuidString)",
+            directoryHint: .isDirectory
+        )
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try archive.write(to: directory.appending(path: "voices.npz"))
+        let error = #expect(throws: (any Error).self) {
+            try KittenVoiceArchiveConverter.prepareVoices(in: directory)
+        }
+        #expect(error?.localizedDescription == "The Kitten voice archive is corrupt.")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["voices.npz"])
+    }
+
+    @Test("ZIP64 sizes must fit inside the declared extra field")
+    func rejectsIncompleteSizeField() throws {
+        var extra = Data()
+        append(UInt16(1), to: &extra)
+        append(UInt16(8), to: &extra)
+        append(UInt64(0), to: &extra)
+        // Padding outside the size field is not a second size.
+        append(UInt64(0), to: &extra)
+        try expectCorruptArchive(
+            makeStoredZIP(name: "empty.txt", contents: Data(), extra: extra)
+        )
+    }
+
+    @Test("Stored entries cannot extend beyond the end of the archive")
+    func rejectsTruncatedEntries() throws {
+        let entry = makeStoredZIP(name: "sample.npy", contents: Data([0]))
+        try expectCorruptArchive(Data(entry.dropLast()))
+        var extra = Data()
+        append(UInt16(1), to: &extra)
+        append(UInt16(16), to: &extra)
+        append(UInt64(1), to: &extra)
+        append(UInt64(1), to: &extra)
+        try expectCorruptArchive(
+            makeStoredZIP(name: "sample.npy", contents: Data(), extra: extra)
+        )
+    }
+
     @Test("Stored NPZ voices are converted to safetensors")
     func convertsStoredNPZ() throws {
         let directory = FileManager.default.temporaryDirectory.appending(
@@ -52,7 +98,7 @@ struct KittenVoiceArchiveConverterTests {
         return result
     }
 
-    private func makeStoredZIP(name: String, contents: Data) -> Data {
+    private func makeStoredZIP(name: String, contents: Data, extra: Data = Data()) -> Data {
         var result = Data()
         append(UInt32(0x0403_4b50), to: &result)
         append(UInt16(20), to: &result)
@@ -61,11 +107,13 @@ struct KittenVoiceArchiveConverterTests {
         append(UInt16(0), to: &result)
         append(UInt16(0), to: &result)
         append(UInt32(0), to: &result)
-        append(UInt32(contents.count), to: &result)
-        append(UInt32(contents.count), to: &result)
+        let size = extra.isEmpty ? UInt32(contents.count) : UInt32.max
+        append(size, to: &result)
+        append(size, to: &result)
         append(UInt16(name.utf8.count), to: &result)
-        append(UInt16(0), to: &result)
+        append(UInt16(extra.count), to: &result)
         result.append(contentsOf: name.utf8)
+        result.append(extra)
         result.append(contentsOf: contents)
         return result
     }
