@@ -20,7 +20,8 @@ struct KittenVoiceArchiveConverterTests {
             try KittenVoiceArchiveConverter.prepareVoices(in: directory)
         }
         #expect(error?.localizedDescription == "The Kitten voice archive is corrupt.")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["voices.npz"])
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(remaining == ["voices.npz"])
     }
 
     @Test("ZIP64 sizes must fit inside the declared extra field")
@@ -40,18 +41,13 @@ struct KittenVoiceArchiveConverterTests {
     func rejectsTruncatedEntries() throws {
         let entry = makeStoredZIP(name: "sample.npy", contents: Data([0]))
         try expectCorruptArchive(Data(entry.dropLast()))
-        var extra = Data()
-        append(UInt16(1), to: &extra)
-        append(UInt16(16), to: &extra)
-        append(UInt64(1), to: &extra)
-        append(UInt64(1), to: &extra)
         try expectCorruptArchive(
-            makeStoredZIP(name: "sample.npy", contents: Data(), extra: extra)
+            makeStoredZIP(name: "sample.npy", contents: Data(), extra: zip64Sizes(1))
         )
     }
 
-    @Test("Stored NPZ voices are converted to safetensors")
-    func convertsStoredNPZ() throws {
+    @Test("Stored NPZ voices are converted to safetensors", arguments: [false, true])
+    func convertsStoredNPZ(zip64: Bool) throws {
         let directory = FileManager.default.temporaryDirectory.appending(
             path: "SayItKittenVoices-\(UUID().uuidString)",
             directoryHint: .isDirectory
@@ -64,7 +60,8 @@ struct KittenVoiceArchiveConverterTests {
 
         let entryName = "expr-voice-2-f.npy"
         let npy = makeNPY(values: [0.25, -0.5, 1])
-        try makeStoredZIP(name: entryName, contents: npy).write(
+        let extra = zip64 ? zip64Sizes(npy.count) : Data()
+        try makeStoredZIP(name: entryName, contents: npy, extra: extra).write(
             to: directory.appending(path: "voices.npz")
         )
 
@@ -98,10 +95,23 @@ struct KittenVoiceArchiveConverterTests {
         return result
     }
 
-    private func makeStoredZIP(name: String, contents: Data, extra: Data = Data()) -> Data {
+    private func zip64Sizes(_ size: Int) -> Data {
+        var extra = Data()
+        append(UInt16(1), to: &extra)
+        append(UInt16(16), to: &extra)
+        append(UInt64(size), to: &extra)
+        append(UInt64(size), to: &extra)
+        return extra
+    }
+
+    private func makeStoredZIP(
+        name: String,
+        contents: Data,
+        extra: Data = Data()
+    ) -> Data {
         var result = Data()
         append(UInt32(0x0403_4b50), to: &result)
-        append(UInt16(20), to: &result)
+        append(UInt16(extra.isEmpty ? 20 : 45), to: &result)
         append(UInt16(0), to: &result)
         append(UInt16(0), to: &result)
         append(UInt16(0), to: &result)

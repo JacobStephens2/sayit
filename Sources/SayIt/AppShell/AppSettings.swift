@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import Observation
 import SayItCore
@@ -281,6 +282,18 @@ final class AppSettings {
         }
     }
 
+    private static func historyQuota(from defaults: UserDefaults) -> Int64 {
+        guard let stored = defaults.object(forKey: Key.historyQuota) else {
+            return BackendSettingsSnapshot().historyQuotaBytes
+        }
+        guard let number = stored as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let bytes = Int64(exactly: number) else {
+            return .max
+        }
+        return bytes
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         onboardingComplete = defaults.bool(forKey: Key.onboardingComplete)
@@ -316,13 +329,11 @@ final class AppSettings {
         volume = defaults.object(forKey: Key.volume) == nil
             ? 1
             : defaults.double(forKey: Key.volume)
-        let storedQuota = defaults.object(forKey: Key.historyQuota)
-        let quota = (storedQuota as? NSNumber).flatMap { Int64(exactly: $0) }
         let initial = BackendSettingsSnapshot()
         let restored = BackendSettingsSnapshot(
             rewindInterval: defaults.double(forKey: Key.rewindInterval),
             forwardInterval: defaults.double(forKey: Key.forwardInterval),
-            historyQuotaBytes: storedQuota == nil ? initial.historyQuotaBytes : quota ?? .max,
+            historyQuotaBytes: Self.historyQuota(from: defaults),
             modelUnloadDelaySeconds: defaults.object(
                 forKey: Key.modelUnloadDelaySeconds
             ) as? Double ?? initial.modelUnloadDelaySeconds

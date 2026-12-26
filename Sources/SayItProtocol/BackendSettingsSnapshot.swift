@@ -165,6 +165,7 @@ public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = Self()
         let loading = decoder.userInfo[Self.loadingStoredSettings] as? Bool == true
         func number<T: Decodable>(
             _ key: CodingKeys,
@@ -212,8 +213,8 @@ public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
             Double.self,
             forKey: .volume
         ) ?? 1
-        rewindInterval = try number(.rewindInterval, default: 15)
-        forwardInterval = try number(.forwardInterval, default: 30)
+        rewindInterval = try number(.rewindInterval, default: defaults.rewindInterval)
+        forwardInterval = try number(.forwardInterval, default: defaults.forwardInterval)
         showNowPlayingTitles = try container.decodeIfPresent(
             Bool.self,
             forKey: .showNowPlayingTitles
@@ -224,7 +225,7 @@ public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
         ) ?? "thirtyDays"
         historyQuotaBytes = try number(
             .historyQuotaBytes,
-            default: 2 * 1_024 * 1_024 * 1_024,
+            default: defaults.historyQuotaBytes,
             invalid: .max
         )
         httpEnabled = try container.decodeIfPresent(
@@ -247,7 +248,10 @@ public struct BackendSettingsSnapshot: Codable, Equatable, Sendable {
             Double.self,
             forKey: .paragraphPauseSeconds
         ) ?? 0.18
-        modelUnloadDelaySeconds = try number(.modelUnloadDelaySeconds, default: 600)
+        modelUnloadDelaySeconds = try number(
+            .modelUnloadDelaySeconds,
+            default: defaults.modelUnloadDelaySeconds
+        )
         textCleaningEnabled = try container.decodeIfPresent(
             Bool.self,
             forKey: .textCleaningEnabled

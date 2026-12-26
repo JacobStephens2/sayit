@@ -6,6 +6,20 @@ import Testing
 
 @Suite("App settings")
 struct AppSettingsTests {
+    @Test("A Boolean quota disables size-based eviction")
+    @MainActor
+    func restoresBooleanHistoryQuotaSafely() throws {
+        let suiteName = "SayItTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: "historyQuota")
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.backendSnapshot().historyQuotaBytes == Int64.max)
+        defaults.set(1, forKey: "historyQuota")
+        #expect(AppSettings(defaults: defaults).historyQuotaBytes == 1)
+    }
+
     @Test("Invalid local preferences are repaired on load and refused on change")
     @MainActor
     func protectsPlaybackAndHistoryPreferences() throws {
