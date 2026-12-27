@@ -120,7 +120,8 @@ struct HistoryStoreTests {
         #expect(queue.claimNext()?.id == waiting.id)
         let finished = try jobJournalText(in: directory)
         #expect(!finished.contains(sample))
-        #expect(finished.contains("Waiting"))
+        #expect(!finished.contains("Waiting"))
+        #expect(queue.jobs.first(where: { $0.id == waiting.id })?.title == "Waiting")
     }
 
     @Test("Startup removes unreferenced recordings and staging files while keeping saved audio")

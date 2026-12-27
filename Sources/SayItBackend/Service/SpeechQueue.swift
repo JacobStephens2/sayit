@@ -76,8 +76,7 @@ final class SpeechQueue {
         records.values.reduce(into: 0) { count, record in
             guard let pending = record.pending else { return }
             // A job being parsed can still move into the confirmation queue.
-            let canPark = (record.job.state == .queued || record.job.state == .parsing)
-                && pending.cleanedText == nil && !pending.submission.permitsLongText
+            let canPark = pending.cleanedText == nil && !pending.submission.permitsLongText
             if record.job.id != claimedID || canPark {
                 count += 1
             }
@@ -348,7 +347,13 @@ final class SpeechQueue {
 
     private func saveJournal() throws {
         let journal = JobJournal(
-            jobs: jobs,
+            jobs: jobs.map { job in
+                // For short submissions the generated title can be the entire speech.
+                guard !job.state.isTerminal else { return job }
+                var metadata = job
+                metadata.title = SpeechTitleGenerator.fallbackTitle
+                return metadata
+            },
             queuedJobIDs: runnableIDs,
             activeJobID: claimedID
         )
