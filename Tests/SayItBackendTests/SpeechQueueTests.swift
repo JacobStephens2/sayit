@@ -7,6 +7,163 @@ import Testing
 @MainActor
 struct SpeechQueueTests {
     @Test
+    func pendingJournalOmitsSpeechDerivedTitles() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let directory = fixture.directories.applicationSupport
+        let queue = SpeechQueue(journalStore: JobJournalStore(directory: directory)) { _ in }
+        let job = try submit("Blue kettle", to: queue)
+        let waiting = try jobJournalText(in: directory)
+        #expect(!waiting.contains("Blue kettle"))
+        #expect(queue.claimNext()?.id == job.id)
+        parkForConfirmation(job, in: queue, text: "Green kettle")
+        let parked = try jobJournalText(in: directory)
+        #expect(!parked.contains("Green kettle"))
+        #expect(queue.jobs.first?.title == "Green kettle")
+    }
+
+    @Test
+    func pauseDuringParsingKeepsConfirmationSlot() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let queue = SpeechQueue(journalStore: store) { _ in }
+        let text = String(repeating: "Blue kettle. ", count: 5_000)
+        let job = try queue.submit(
+            SpeechSubmission(text: text, source: .http), title: "Blue kettle."
+        )
+        #expect(queue.claimNext()?.id == job.id)
+        #expect(queue.updateActive(job.id, state: .parsing, progress: 0.02))
+        #expect(queue.updateActive(job.id, state: .paused, progress: 0))
+        for number in 1...31 {
+            _ = try submit("Waiting \(number)", to: queue)
+        }
+        #expect(throws: ServiceFailure.self) {
+            try submit("Overflow", to: queue)
+        }
+        parkForConfirmation(job, in: queue, text: text)
+        let snapshot = queue.snapshot(playbackState: .idle, playbackProgress: 0)
+        #expect(snapshot.runnableJobs.count + snapshot.confirmationJobs.count == 32)
+    }
+
+    @Test
+    func waitingSpeechStaysInMemoryAcrossCheckpoints() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let directory = fixture.directories.applicationSupport
+        let store = JobJournalStore(directory: directory)
+        let queue = SpeechQueue(journalStore: store) { _ in }
+        let submission = SpeechSubmission(
+            text: "Original body", representationData: Data("Example bytes".utf8), source: .http
+        )
+        let job = try queue.submit(submission, title: "Example")
+        let waiting = try jobJournalText(in: directory)
+        #expect(!waiting.contains("Original body"))
+        #expect(!waiting.contains("representationData"))
+        #expect(store.load()?.queuedJobIDs == [job.id])
+
+        #expect(queue.claimNext()?.id == job.id)
+        let cleaned = parkForConfirmation(job, in: queue, text: "Cleaned body")
+        let parked = try jobJournalText(in: directory)
+        #expect(!parked.contains("Cleaned body"))
+        #expect(!parked.contains("Original body"))
+        #expect(store.load()?.jobs.first?.state == .awaitingConfirmation)
+
+        try queue.confirm(job.id)
+        let work = try #require(queue.claimNext())
+        #expect(work.pending.submission.text == submission.text)
+        #expect(work.pending.cleanedText == cleaned)
+    }
+
+    @Test
+    func fullQueueRefusesMoreWaitingSpeechWithoutChangingAcceptedJobs() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let directory = fixture.directories.applicationSupport
+        let queue = SpeechQueue(journalStore: JobJournalStore(directory: directory)) { _ in }
+        let parked = try submit("Confirm", to: queue)
+        #expect(queue.claimNext()?.id == parked.id)
+        parkForConfirmation(parked, in: queue, text: "Long example")
+        let active = try submit("Active", to: queue)
+        #expect(queue.claimNext()?.id == active.id)
+        let ready = CleanedText(
+            text: active.title,
+            title: active.title,
+            detectedLanguage: nil,
+            cleanupSummary: CleanupSummary(sourceFormat: "plainText"),
+            requiresLongTextConfirmation: false
+        )
+        #expect(queue.recordCleanedText(ready, for: active.id) == .ready)
+        #expect(queue.updateActive(active.id, state: .paused, progress: 0.5))
+        let waiting = try (1...31).map { try submit("Waiting \($0)", to: queue) }
+        let before = try jobJournalText(in: directory)
+
+        for policy in [QueuePolicy.enqueue, .interruptCurrent] {
+            do {
+                _ = try submit("Overflow", to: queue, policy: policy)
+                Issue.record("Accepted a 33rd waiting job")
+            } catch let failure as ServiceFailure {
+                #expect(failure.code == "queue.full")
+                #expect(failure.message.contains("32"))
+            }
+        }
+        let after = try jobJournalText(in: directory)
+        #expect(after == before)
+        #expect(queue.activeJobID == active.id)
+        try queue.confirm(parked.id)
+        #expect(queue.finishActive(active.id, as: .completed))
+        for job in waiting + [parked] {
+            let work = try #require(queue.claimNext())
+            #expect(work.id == job.id)
+            #expect(work.pending.submission.text == job.title)
+            #expect(queue.finishActive(job.id, as: .completed))
+        }
+        #expect(queue.claimNext() == nil)
+    }
+
+    @Test
+    func parsingReservesConfirmationSpaceAndReplacementFreesIt() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let queue = SpeechQueue(journalStore: store) { _ in }
+        let active = try submit("Parsing", to: queue)
+        #expect(queue.claimNext()?.id == active.id)
+        #expect(queue.updateActive(active.id, state: .parsing, progress: 0.02))
+        for number in 1...31 {
+            _ = try submit("Waiting \(number)", to: queue)
+        }
+        #expect(throws: ServiceFailure.self) {
+            try submit("Overflow", to: queue)
+        }
+        let replacement = try submit("Replacement", to: queue, policy: .replaceAll)
+        #expect(store.load()?.queuedJobIDs == [replacement.id])
+        #expect(queue.jobs.filter { $0.state == .canceled }.count == 31)
+    }
+
+    @Test
+    func preapprovedAndConfirmedSpeechReleaseTheWaitingSlotWhenClaimed() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let queue = SpeechQueue(journalStore: store) { _ in }
+        let preapproved = SpeechSubmission(text: "Preapproved", source: .http, permitsLongText: true)
+        let active = try queue.submit(preapproved, title: "Preapproved")
+        #expect(queue.claimNext()?.id == active.id)
+        #expect(queue.updateActive(active.id, state: .parsing, progress: 0.02))
+        try expectRoomFor32WaitingJobs(in: queue)
+
+        #expect(queue.cancelWaitingJobs())
+        #expect(queue.finishActive(active.id, as: .completed))
+        let confirmed = try submit("Confirm", to: queue)
+        #expect(queue.claimNext()?.id == confirmed.id)
+        parkForConfirmation(confirmed, in: queue, text: "Long example")
+        try queue.confirm(confirmed.id)
+        #expect(queue.claimNext()?.id == confirmed.id)
+        try expectRoomFor32WaitingJobs(in: queue)
+    }
+
+    @Test
     func terminalHistoryKeepsOldActiveQueuedAndConfirmationWork() throws {
         let fixture = try TemporaryBackendFixture()
         defer { fixture.remove() }
@@ -14,33 +171,26 @@ struct SpeechQueueTests {
             journalStore: JobJournalStore(directory: fixture.directories.applicationSupport)
         ) { _ in }
 
-        let confirmation = queue.submit(
+        let confirmation = try queue.submit(
             SpeechSubmission(text: "Original long text", source: .frontend),
             title: "Original title"
         )
         #expect(queue.claimNext()?.id == confirmation.id)
-        let cleaned = CleanedText(
-            text: "Cleaned long text",
-            title: "Cleaned title",
-            detectedLanguage: nil,
-            cleanupSummary: CleanupSummary(sourceFormat: "plainText"),
-            requiresLongTextConfirmation: true
-        )
-        #expect(queue.recordCleanedText(cleaned, for: confirmation.id) == .awaitingConfirmation)
+        let cleaned = parkForConfirmation(confirmation, in: queue, text: "Cleaned long text")
 
-        let active = queue.submit(
+        let active = try queue.submit(
             SpeechSubmission(text: "Old active text", source: .frontend),
             title: "Old active"
         )
         #expect(queue.claimNext()?.id == active.id)
-        let queued = queue.submit(
+        let queued = try queue.submit(
             SpeechSubmission(text: "Old queued text", source: .frontend),
             title: "Old queued"
         )
 
         var canceledIDs: [UUID] = []
         for number in 1...502 {
-            let job = queue.submit(
+            let job = try queue.submit(
                 SpeechSubmission(text: "New speech \(number)", source: .http),
                 title: "New speech \(number)"
             )
@@ -78,27 +228,20 @@ struct SpeechQueueTests {
             journalStore: JobJournalStore(directory: fixture.directories.applicationSupport)
         ) { _ in }
 
-        let parked = submit("Awaiting confirmation", to: queue)
+        let parked = try submit("Awaiting confirmation", to: queue)
         #expect(queue.claimNext()?.id == parked.id)
-        let cleaned = CleanedText(
-            text: parked.title,
-            title: parked.title,
-            detectedLanguage: nil,
-            cleanupSummary: CleanupSummary(sourceFormat: "plainText"),
-            requiresLongTextConfirmation: true
-        )
-        #expect(queue.recordCleanedText(cleaned, for: parked.id) == .awaitingConfirmation)
+        parkForConfirmation(parked, in: queue, text: parked.title)
 
-        let first = submit("First", to: queue)
-        let second = submit("Second", to: queue)
-        let interrupt = submit("Interrupt", to: queue, policy: .interruptCurrent)
+        let first = try submit("First", to: queue)
+        let second = try submit("Second", to: queue)
+        let interrupt = try submit("Interrupt", to: queue, policy: .interruptCurrent)
         let snapshot = queue.snapshot(playbackState: .idle, playbackProgress: 0)
         #expect(snapshot.runnableJobs.map(\.id) == [interrupt.id, first.id, second.id])
         #expect(snapshot.confirmationJobs.map(\.id) == [parked.id])
         #expect(queue.claimNext()?.id == interrupt.id)
         #expect(queue.finishActive(interrupt.id, as: .completed))
 
-        let replacement = submit("Replace all", to: queue, policy: .replaceAll)
+        let replacement = try submit("Replace all", to: queue, policy: .replaceAll)
         #expect(queue.claimNext()?.id == replacement.id)
         #expect(queue.finishActive(replacement.id, as: .completed))
         #expect(queue.claimNext() == nil)
@@ -114,14 +257,14 @@ struct SpeechQueueTests {
             journalStore: JobJournalStore(directory: fixture.directories.applicationSupport)
         ) { _ in }
 
-        let active = submit("Fading out", to: queue)
+        let active = try submit("Fading out", to: queue)
         #expect(queue.claimNext()?.id == active.id)
         #expect(queue.updateActive(active.id, state: .playing, progress: 0.4))
         #expect(queue.detachActiveForCancellation() == active.id)
         #expect(queue.activeJobID == nil)
         #expect(queue.jobs.first?.state == .playing)
 
-        let next = submit("Next speech", to: queue)
+        let next = try submit("Next speech", to: queue)
         #expect(queue.claimNext()?.id == next.id)
         #expect(!queue.updateActive(active.id, state: .paused, progress: 0.5))
         #expect(!queue.finishActive(active.id, as: .completed))
@@ -149,7 +292,7 @@ struct SpeechQueueTests {
         defer { fixture.remove() }
         let store = JobJournalStore(directory: fixture.directories.applicationSupport)
         let queue = SpeechQueue(journalStore: store) { _ in }
-        let job = submit("Progress", to: queue)
+        let job = try submit("Progress", to: queue)
         #expect(queue.claimNext()?.id == job.id)
         #expect(store.load()?.activeJobID == job.id)
         #expect(store.load()?.queuedJobIDs == [])
@@ -189,7 +332,8 @@ struct SpeechQueueTests {
 
         let checkpoint = try #require(store.load())
         #expect(checkpoint.jobs.map(\.id) == ids)
-        #expect(checkpoint.pendingJobs.isEmpty)
+        let rewritten = try jobJournalText(in: directory)
+        #expect(!rewritten.contains("pendingJobs"))
         #expect(checkpoint.queuedJobIDs.isEmpty)
         #expect(checkpoint.activeJobID == nil)
         let restarted = SpeechQueue(journalStore: store) { #expect($0.isEmpty) }
@@ -208,7 +352,6 @@ struct SpeechQueueTests {
         }
         try store.save(JobJournal(
             jobs: terminal + [interrupted],
-            pendingJobs: [:],
             queuedJobIDs: [],
             activeJobID: interrupted.id
         ))
@@ -230,19 +373,45 @@ struct SpeechQueueTests {
         let store = JobJournalStore(directory: missing)
         let queue = SpeechQueue(journalStore: store) { _ in }
 
-        let job = submit("Speak without a writable journal", to: queue)
+        let job = try submit("Speak without a writable journal", to: queue)
         #expect(queue.claimNext()?.id == job.id)
         #expect(queue.finishActive(job.id, as: .completed))
         #expect(queue.jobs.first?.state == .completed)
         #expect(store.load() == nil)
     }
 
+    private func expectRoomFor32WaitingJobs(in queue: SpeechQueue) throws {
+        for number in 1...32 {
+            _ = try submit("Waiting \(number)", to: queue)
+        }
+        #expect(throws: ServiceFailure.self) {
+            try submit("Overflow", to: queue)
+        }
+    }
+
+    @discardableResult
+    private func parkForConfirmation(
+        _ job: SpeechJob,
+        in queue: SpeechQueue,
+        text: String
+    ) -> CleanedText {
+        let cleaned = CleanedText(
+            text: text,
+            title: String(text.prefix(40)),
+            detectedLanguage: nil,
+            cleanupSummary: CleanupSummary(sourceFormat: "plainText"),
+            requiresLongTextConfirmation: true
+        )
+        #expect(queue.recordCleanedText(cleaned, for: job.id) == .awaitingConfirmation)
+        return cleaned
+    }
+
     private func submit(
         _ text: String,
         to queue: SpeechQueue,
         policy: QueuePolicy = .enqueue
-    ) -> SpeechJob {
-        queue.submit(SpeechSubmission(text: text, source: .frontend, queuePolicy: policy), title: text)
+    ) throws -> SpeechJob {
+        try queue.submit(SpeechSubmission(text: text, source: .frontend, queuePolicy: policy), title: text)
     }
 }
 

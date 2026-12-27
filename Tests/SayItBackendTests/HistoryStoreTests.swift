@@ -19,7 +19,7 @@ struct HistoryStoreTests {
         try store.begin(request)
         let job = SpeechJob(id: request.id, source: .frontend, title: "Red plate", state: .completed)
         try journal.save(JobJournal(
-            jobs: [job], pendingJobs: [:], queuedJobIDs: [], activeJobID: nil
+            jobs: [job], queuedJobIDs: [], activeJobID: nil
         ))
         let file = directory.appending(path: "Speech Jobs.json")
         let staged = directory.appending(path: "staged.json")
@@ -45,7 +45,7 @@ struct HistoryStoreTests {
         let store = try HistoryStore(directories: fixture.directories)
         store.onRemoval = queue.removeHistoryText
         let text = "Orange mug"
-        let job = queue.submit(SpeechSubmission(text: text, source: .frontend), title: text)
+        let job = try queue.submit(SpeechSubmission(text: text, source: .frontend), title: text)
         #expect(queue.claimNext()?.id == job.id)
         #expect(queue.updateActive(job.id, state: .parsing, progress: 0.02))
         try store.removeAll(including: queue.activeJobID)
@@ -68,7 +68,7 @@ struct HistoryStoreTests {
         let store = try HistoryStore(directories: fixture.directories)
         store.onRemoval = queue.removeHistoryText
         let text = "White plate"
-        let job = queue.submit(SpeechSubmission(text: text, source: .frontend), title: text)
+        let job = try queue.submit(SpeechSubmission(text: text, source: .frontend), title: text)
         #expect(queue.claimNext()?.id == job.id)
         try store.begin(makeRequest(id: job.id, text: text, title: text))
         let path = "\(job.id.uuidString).m4a"
@@ -98,7 +98,7 @@ struct HistoryStoreTests {
         let store = try HistoryStore(directories: fixture.directories)
         store.onRemoval = queue.removeHistoryText
         let sample = "Yellow saucer"
-        let job = queue.submit(SpeechSubmission(text: sample, source: .frontend), title: sample)
+        let job = try queue.submit(SpeechSubmission(text: sample, source: .frontend), title: sample)
         #expect(queue.claimNext()?.id == job.id)
         let request = try makeRequest(
             id: job.id, text: sample, title: sample,
@@ -106,7 +106,7 @@ struct HistoryStoreTests {
         )
         #expect(queue.recordCleanedText(request.cleanedText, for: job.id) == .ready)
         try store.begin(request)
-        let waiting = queue.submit(
+        let waiting = try queue.submit(
             SpeechSubmission(text: "Waiting", source: .frontend), title: "Waiting"
         )
 
@@ -120,7 +120,8 @@ struct HistoryStoreTests {
         #expect(queue.claimNext()?.id == waiting.id)
         let finished = try jobJournalText(in: directory)
         #expect(!finished.contains(sample))
-        #expect(finished.contains("Waiting"))
+        #expect(!finished.contains("Waiting"))
+        #expect(queue.jobs.first(where: { $0.id == waiting.id })?.title == "Waiting")
     }
 
     @Test("Startup removes unreferenced recordings and staging files while keeping saved audio")

@@ -137,6 +137,14 @@ frontmost app's selection only when requested. An optional, token-protected HTTP
 server exposes the same synthesis engine to other local apps through a
 versioned REST API bound to `127.0.0.1`.
 
+The speech queue holds up to **32 waiting jobs** across HTTP and XPC.
+Jobs awaiting long-text confirmation count toward the limit. A job being
+parsed reserves a slot if it might need confirmation. Playing and paused
+speech use no waiting slot. When full, `enqueue` and `interruptCurrent`
+return `queue.full` (HTTP 429) and preserve playback and queue order.
+Finish or cancel a job to free space. The `replaceAll` policy clears
+waiting jobs before adding the replacement.
+
 The synthesis layer is built primarily on
 [MLX Audio](https://github.com/Blaizzy/mlx-audio), with the native Swift
 integration provided by

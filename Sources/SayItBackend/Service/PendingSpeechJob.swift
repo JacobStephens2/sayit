@@ -2,7 +2,7 @@ import Foundation
 import SayItCore
 import SayItProtocol
 
-struct PendingSpeechJob: Codable, Sendable {
+struct PendingSpeechJob: Sendable {
     let submission: SpeechSubmission
     var cleanedText: CleanedText?
 }

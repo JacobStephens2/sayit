@@ -24,7 +24,7 @@ struct BackendServiceCommandTests {
                 SpeechJob(id: first, source: .frontend, title: "Blue teapot", state: .completed),
                 SpeechJob(id: second, source: .frontend, title: "Green cup", state: .completed)
             ],
-            pendingJobs: [:], queuedJobIDs: [], activeJobID: nil
+            queuedJobIDs: [], activeJobID: nil
         ))
         let service = try SayItBackendService(
             directories: fixture.directories,
@@ -1325,6 +1325,38 @@ struct BackendServiceCommandTests {
         #expect(playing.queuedJobs.isEmpty)
         _ = await fixture.service.handle(.init(command: .cancelJob(confirmation.id)))
         _ = await fixture.service.handle(.init(command: .clear))
+    }
+
+    @Test
+    func fullQueueRejectsAnInterruptBeforeStoppingPlayback() async throws {
+        let fixture = try ServiceFixture(synthesizesAudio: true)
+        defer { fixture.remove() }
+        try fixture.seedInstallation(modelID: fixture.seedModelID)
+        let service = fixture.service
+        await service.start()
+        let active = SpeechSubmission(text: "Pause me.", source: .frontend)
+        let job = try submittedJob(await service.handle(.init(command: .submit(active))))
+        _ = try await waitForServiceSnapshot(service) {
+            $0.activeJob?.id == job.id && $0.playback.state == PlaybackState.playing.rawValue
+        }
+        _ = await service.handle(.init(command: .pause))
+        for number in 1...32 {
+            let submission = SpeechSubmission(text: "Waiting \(number)", source: .http)
+            _ = try submittedJob(await service.handle(.init(command: .submit(submission))))
+        }
+        let before = try snapshot(await service.handle(.init(command: .snapshot)))
+        let interrupt = SpeechSubmission(text: "Overflow", source: .frontend, queuePolicy: .interruptCurrent)
+        let response = await service.handle(.init(command: .submit(interrupt)))
+        let encoded = try SayItWireCodec.encode(response)
+        let refusal = try failure(SayItWireCodec.decode(ServiceResponse.self, from: encoded))
+        #expect(refusal.code == "queue.full")
+        #expect(refusal.message.contains("32"))
+        let after = try snapshot(await service.handle(.init(command: .snapshot)))
+        #expect(after.activeJob?.id == job.id)
+        #expect(after.playback.state == PlaybackState.paused.rawValue)
+        #expect(after.queuedJobs.map(\.id) == before.queuedJobs.map(\.id))
+        #expect(after.revision == before.revision)
+        await service.shutdown()
     }
 
     @Test(

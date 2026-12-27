@@ -99,7 +99,7 @@ struct BackendPersistenceTests {
         #expect(store.value == original)
     }
 
-    @Test("Job journals round-trip every queue component")
+    @Test("Job journals round-trip job metadata and queue order")
     @MainActor
     func jobJournalRoundTrip() throws {
         let fixture = try TemporaryBackendFixture()
@@ -109,16 +109,8 @@ struct BackendPersistenceTests {
         )
         let active = SpeechJob(source: .frontend, title: "Active")
         let queued = SpeechJob(source: .http, title: "Queued")
-        let pending = PendingSpeechJob(
-            submission: SpeechSubmission(
-                text: "Queued text",
-                source: .http
-            ),
-            cleanedText: nil
-        )
         let journal = JobJournal(
             jobs: [active, queued],
-            pendingJobs: [queued.id: pending],
             queuedJobIDs: [queued.id],
             activeJobID: active.id
         )
@@ -127,7 +119,6 @@ struct BackendPersistenceTests {
         try store.save(journal)
         let restored = try #require(store.load())
         #expect(restored.jobs.map(\.id) == [active.id, queued.id])
-        #expect(restored.pendingJobs[queued.id]?.submission.text == "Queued text")
         #expect(restored.queuedJobIDs == [queued.id])
         #expect(restored.activeJobID == active.id)
     }
@@ -156,7 +147,6 @@ struct BackendPersistenceTests {
             try failingStore.save(
                 JobJournal(
                     jobs: [],
-                    pendingJobs: [:],
                     queuedJobIDs: [],
                     activeJobID: nil
                 )

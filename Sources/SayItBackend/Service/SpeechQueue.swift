@@ -34,6 +34,7 @@ final class SpeechQueue {
         var historyRemoved = false
     }
 
+    private static let waitingJobLimit = 32
     private static let terminalHistoryLimit = 500
 
     private let journalStore: JobJournalStore
@@ -71,9 +72,25 @@ final class SpeechQueue {
         try saveJournal()
     }
 
-    func submit(_ submission: SpeechSubmission, title: String) -> SpeechJob {
-        if submission.queuePolicy == .replaceAll, cancelWaitingRecords() {
-            pruneTerminalHistory()
+    private var waitingJobCount: Int {
+        records.values.reduce(into: 0) { count, record in
+            guard let pending = record.pending else { return }
+            // A job being parsed can still move into the confirmation queue.
+            let canPark = pending.cleanedText == nil && !pending.submission.permitsLongText
+            if record.job.id != claimedID || canPark {
+                count += 1
+            }
+        }
+    }
+
+    func submit(_ submission: SpeechSubmission, title: String) throws -> SpeechJob {
+        if submission.queuePolicy == .replaceAll {
+            if cancelWaitingRecords() { pruneTerminalHistory() }
+        } else if waitingJobCount >= Self.waitingJobLimit {
+            throw ServiceFailure(
+                code: "queue.full",
+                message: "The speech queue is full (limit \(Self.waitingJobLimit)). Finish or cancel a job and try again."
+            )
         }
 
         let job = SpeechJob(source: submission.source, title: title)
@@ -298,9 +315,7 @@ final class SpeechQueue {
     private func recover(reconcileHistory: ([UUID]) -> Void) {
         guard let journal = journalStore.load() else { return }
         var interruptedIDs: [UUID] = []
-        var changed = journal.activeJobID != nil
-            || !journal.queuedJobIDs.isEmpty
-            || !journal.pendingJobs.isEmpty
+        var changed = journal.activeJobID != nil || !journal.queuedJobIDs.isEmpty
         for var job in journal.jobs {
             guard records[job.id] == nil else {
                 changed = true
@@ -332,8 +347,13 @@ final class SpeechQueue {
 
     private func saveJournal() throws {
         let journal = JobJournal(
-            jobs: jobs,
-            pendingJobs: records.compactMapValues { $0.historyRemoved ? nil : $0.pending },
+            jobs: jobs.map { job in
+                // For short submissions the generated title can be the entire speech.
+                guard !job.state.isTerminal else { return job }
+                var metadata = job
+                metadata.title = SpeechTitleGenerator.fallbackTitle
+                return metadata
+            },
             queuedJobIDs: runnableIDs,
             activeJobID: claimedID
         )

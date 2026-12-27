@@ -83,6 +83,7 @@ struct HTTPInfrastructureTests {
         #expect(server.status(for: "job.not_awaiting") == 409)
         #expect(server.status(for: "voice.active_cannot_remove") == 409)
         #expect(server.status(for: "speech.too_long") == 413)
+        #expect(server.status(for: "queue.full") == 429)
         #expect(server.status(for: "request.invalid") == 400)
 
         let unauthorized = server.problemResponse(
@@ -317,6 +318,32 @@ struct HTTPInfrastructureTests {
                 )
                 #expect(job.id == firstID)
             }
+            // Each long submission will wait for confirmation, including the first one.
+            for _ in 1...31 {
+                try await client.execute(
+                    uri: "/v1/jobs",
+                    method: .post,
+                    headers: jsonHeaders,
+                    body: body
+                ) {
+                    #expect($0.status == .accepted)
+                }
+            }
+            try await client.execute(
+                uri: "/v1/jobs",
+                method: .post,
+                headers: jsonHeaders,
+                body: body
+            ) {
+                #expect($0.status == .tooManyRequests)
+                let problem = try SayItWireCodec.decode(
+                    APIProblem.self,
+                    from: Data($0.body.readableBytesView)
+                )
+                #expect(problem.code == "queue.full")
+                #expect(problem.detail.contains("32"))
+                #expect($0.headers[.location] == nil)
+            }
             try await client.execute(
                 uri: "/v1/jobs/not-a-uuid",
                 method: .get,
@@ -333,6 +360,7 @@ struct HTTPInfrastructureTests {
             }
         }
         #expect(fixture.playback.elapsed == 12)
+        await fixture.backend.shutdown()
     }
 }
 
