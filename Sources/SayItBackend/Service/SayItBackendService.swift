@@ -1491,16 +1491,12 @@ public final class SayItBackendService: SayItService {
             )
         }
 
-        switch submission.queuePolicy {
-        case .enqueue:
-            break
-        case .interruptCurrent, .replaceAll:
+        let title = SpeechTitleGenerator().title(from: submission.text)
+        let job = try speechQueue.submit(submission, title: title)
+        revision &+= 1
+        if submission.queuePolicy != .enqueue {
             await cancelActiveJob(startNext: false)
         }
-
-        let title = SpeechTitleGenerator().title(from: submission.text)
-        let job = speechQueue.submit(submission, title: title)
-        revision &+= 1
         startNextJobIfNeeded()
         return job
     }

@@ -65,6 +65,10 @@ paths:
           $ref: "#/components/responses/JSONResponse"
     post:
       operationId: createJob
+      description: |
+        Up to 32 jobs can wait, including jobs awaiting long-text confirmation.
+        When full, enqueue and interruptCurrent return 429 with code queue.full
+        before interrupting playback. replaceAll clears waiting jobs to make room.
       parameters:
         - in: header
           name: Idempotency-Key
@@ -83,6 +87,8 @@ paths:
         "400":
           $ref: "#/components/responses/Problem"
         "413":
+          $ref: "#/components/responses/Problem"
+        "429":
           $ref: "#/components/responses/Problem"
   /jobs/{id}:
     parameters:

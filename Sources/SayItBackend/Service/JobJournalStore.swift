@@ -4,7 +4,6 @@ import SayItProtocol
 
 struct JobJournal: Codable {
     var jobs: [SpeechJob]
-    var pendingJobs: [UUID: PendingSpeechJob]
     var queuedJobIDs: [UUID]
     var activeJobID: UUID?
 }

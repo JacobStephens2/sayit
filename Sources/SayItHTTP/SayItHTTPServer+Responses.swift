@@ -247,6 +247,9 @@ extension SayItHTTPServer {
     }
 
     func status(for code: String) -> Int {
+        if code == "queue.full" {
+            return 429
+        }
         if code.contains("not_found") || code.contains("unavailable") {
             return 404
         }
