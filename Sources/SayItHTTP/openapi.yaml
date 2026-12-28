@@ -34,6 +34,9 @@ paths:
   /state:
     get:
       operationId: getState
+      description: |
+        Requires the state:read token scope. The snapshot includes non-secret
+        settings and the text currently being spoken.
       responses:
         "200":
           $ref: "#/components/responses/JSONResponse"
@@ -44,6 +47,9 @@ paths:
   /events:
     get:
       operationId: getEvents
+      description: |
+        Requires the state:read token scope. State events can include non-secret
+        settings and the text currently being spoken.
       parameters:
         - in: header
           name: Last-Event-ID
@@ -60,6 +66,7 @@ paths:
   /jobs:
     get:
       operationId: listJobs
+      description: Requires the state:read token scope.
       responses:
         "200":
           $ref: "#/components/responses/JSONResponse"
@@ -95,6 +102,7 @@ paths:
       - $ref: "#/components/parameters/Identifier"
     get:
       operationId: getJob
+      description: Requires the state:read token scope.
       responses:
         "200":
           $ref: "#/components/responses/JSONResponse"
