@@ -8,6 +8,194 @@ import Testing
 @Suite("Backend history storage", .serialized)
 @MainActor
 struct HistoryStoreTests {
+    private func beginJob(
+        in store: HistoryStore,
+        journal: JobJournalStore
+    ) throws -> (SpeechQueue, SpeechJob) {
+        let queue = SpeechQueue(journalStore: journal) { [weak store] outcome in
+            store?.reconcile(outcome)
+        }
+        let text = "Blue teapot"
+        let job = try queue.submit(SpeechSubmission(text: text, source: .frontend), title: text)
+        #expect(queue.claimNext()?.id == job.id)
+        try store.begin(makeRequest(id: job.id, text: text, title: text))
+        return (queue, job)
+    }
+
+    @MainActor
+    private final class StorageFailure {
+        var failSave = false
+        var failFetch = false
+
+        func save(_ context: ModelContext) throws {
+            if failSave { throw CocoaError(.fileWriteOutOfSpace) }
+            try context.save()
+        }
+
+        func fetch(
+            _ context: ModelContext,
+            _ descriptor: FetchDescriptor<SpeechItem>
+        ) throws -> [SpeechItem] {
+            if failFetch { throw CocoaError(.fileReadUnknown) }
+            return try context.fetch(descriptor)
+        }
+    }
+
+    @Test("A failed history save rolls back without blocking the next job")
+    func failedHistoryWrite() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let failure = StorageFailure()
+        let store = try HistoryStore(directories: fixture.directories, saveContext: failure.save)
+        let journal = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let (queue, job) = try beginJob(in: store, journal: journal)
+        let revision = store.revision
+        failure.failSave = true
+        #expect(throws: CocoaError.self) {
+            try store.complete(id: job.id, duration: 1, audioRelativePath: "test.m4a", audioByteCount: 1)
+        }
+        let code = "history.audio_archive_failed"
+        #expect(store.settlePending(id: job.id, state: .failed, code: code) == .writeFailed)
+        #expect(queue.finishActive(job.id, as: .canceled))
+        #expect(journal.load()?.jobs.first?.state == .canceled)
+        #expect(store.revision == revision)
+        #expect(store.items.first?.state == .generating)
+
+        failure.failSave = false
+        let next = try queue.submit(SpeechSubmission(text: "Next", source: .frontend), title: "Next")
+        #expect(queue.claimNext()?.id == next.id)
+        try store.begin(makeRequest(id: next.id, text: "Next", title: "Next"))
+        #expect(queue.finishActive(next.id, as: .canceled))
+        #expect(store.items.first { $0.id == next.id }?.state == .canceled)
+        #expect(store.items.first { $0.id == job.id }?.state == .generating)
+    }
+
+    @Test("A failed refresh after saving keeps the recording and advances the revision once")
+    func committedRecordingSurvivesRefreshFailure() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let failure = StorageFailure()
+        let store = try HistoryStore(directories: fixture.directories, fetchVisible: failure.fetch)
+        let journal = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let (queue, job) = try beginJob(in: store, journal: journal)
+        let revision = store.revision
+        let path = AudioArchive.recordingName(for: job.id)
+        let url = fixture.directories.historyAudio.appending(path: path)
+        try Data([1]).write(to: url)
+        failure.failFetch = true
+        try store.complete(id: job.id, duration: 1, audioRelativePath: path, audioByteCount: 1)
+        #expect(queue.finishActive(job.id, as: .canceled))
+        #expect(store.revision == revision + 1)
+        let reopened = try HistoryStore(directories: fixture.directories)
+        #expect(reopened.items.first?.state == .completed)
+        #expect(try Data(contentsOf: url) == Data([1]))
+        failure.failFetch = false
+        try store.togglePinned(id: job.id)
+        #expect(store.items.first?.state == .completed)
+    }
+
+    @Test("A rolled-back deletion keeps the job eligible for cancellation")
+    func cancellationAfterFailedRemoval() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let failure = StorageFailure()
+        let store = try HistoryStore(directories: fixture.directories, saveContext: failure.save)
+        let journal = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let (queue, job) = try beginJob(in: store, journal: journal)
+        store.onRemoval = queue.removeHistoryText
+        failure.failSave = true
+        #expect(throws: CocoaError.self) { try store.remove(id: job.id) }
+        #expect(queue.keepsHistory(for: job.id))
+        #expect(store.items.first?.state == .generating)
+        failure.failSave = false
+        #expect(queue.finishActive(job.id, as: .canceled))
+        #expect(store.items.first?.state == .canceled)
+        let journalText = try jobJournalText(in: fixture.directories.applicationSupport)
+        #expect(!journalText.contains(job.title))
+    }
+
+    @Test("Only pending history follows the accepted terminal outcome", arguments: [
+        SpeechQueue.TerminalOutcome.canceled,
+        .failed(code: "playback.failed", message: "Playback stopped")
+    ])
+    func terminalHistory(_ outcome: SpeechQueue.TerminalOutcome) throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = try HistoryStore(directories: fixture.directories)
+        let journal = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let (queue, job) = try beginJob(in: store, journal: journal)
+        let revision = store.revision
+        #expect(queue.finishActive(job.id, as: outcome))
+        let expected: SpeechItemState = if case .canceled = outcome { .canceled } else { .failed }
+        #expect(store.items.first?.state == expected)
+        #expect(store.revision == revision + 1)
+
+        let path = AudioArchive.recordingName(for: job.id)
+        let url = fixture.directories.historyAudio.appending(path: path)
+        try Data([1]).write(to: url)
+        try store.complete(id: job.id, duration: 1, audioRelativePath: path, audioByteCount: 1)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(store.revision == revision + 1)
+        let reopened = try HistoryStore(directories: fixture.directories)
+        let stored = try ModelContext(reopened.container).fetch(FetchDescriptor<SpeechItem>())
+        let item = try #require(stored.first)
+        #expect(item.stateRawValue == expected.rawValue)
+        #expect(item.failureCode == (expected == .failed ? "playback.failed" : nil))
+        #expect(item.audioRelativePath == nil)
+    }
+
+    @Test("An archived recording survives a later playback outcome", arguments: [
+        SpeechQueue.TerminalOutcome.canceled,
+        .failed(code: "playback.failed", message: "Playback stopped")
+    ])
+    func recordingBeforePlaybackExit(_ outcome: SpeechQueue.TerminalOutcome) throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = try HistoryStore(directories: fixture.directories)
+        let journal = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let (queue, job) = try beginJob(in: store, journal: journal)
+        let path = AudioArchive.recordingName(for: job.id)
+        let url = fixture.directories.historyAudio.appending(path: path)
+        try Data([1]).write(to: url)
+        let timing = [PlaybackTextChunk(textStart: 0, textEnd: 4, audioStart: 0, audioEnd: 1)]
+        try store.complete(
+            id: job.id, duration: 1, audioRelativePath: path, audioByteCount: 1, spokenChunks: timing
+        )
+        let revision = store.revision
+        if case .canceled = outcome {
+            #expect(queue.detachActiveForCancellation() == job.id)
+            #expect(queue.finishCancellation(job.id))
+        } else {
+            #expect(queue.finishActive(job.id, as: outcome))
+        }
+        #expect(store.revision == revision)
+        #expect(store.items.first?.state == .completed)
+        #expect(try store.playbackTiming(id: job.id) == timing)
+        #expect(try Data(contentsOf: url) == Data([1]))
+    }
+
+    @Test("A playback error and a late recording preserve the original archive failure")
+    func archiveFailureBeforePlaybackExit() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = try HistoryStore(directories: fixture.directories)
+        let journal = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let (queue, job) = try beginJob(in: store, journal: journal)
+        let code = "history.audio_archive_failed"
+        #expect(store.settlePending(id: job.id, state: .failed, code: code) == .saved)
+        let revision = store.revision
+        #expect(queue.finishActive(job.id, as: .failed(code: "playback.failed", message: "Stopped")))
+        let path = AudioArchive.recordingName(for: job.id)
+        let url = fixture.directories.historyAudio.appending(path: path)
+        try Data([1]).write(to: url)
+        try store.complete(id: job.id, duration: 1, audioRelativePath: path, audioByteCount: 1)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(store.revision == revision)
+        let stored = try ModelContext(store.container).fetch(FetchDescriptor<SpeechItem>())
+        #expect(stored.first?.failureCode == code)
+        #expect(stored.first?.stateRawValue == SpeechItemState.failed.rawValue)
+    }
+
     @Test("Deletion rewrites the journal even when the job was unavailable during recovery")
     func unavailableJournalAtRecovery() throws {
         let fixture = try TemporaryBackendFixture()

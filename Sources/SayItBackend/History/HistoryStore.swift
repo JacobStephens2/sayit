@@ -1,6 +1,7 @@
 import Foundation
 
 import Observation
+import OSLog
 import SayItCore
 import SayItProtocol
 import SwiftData
@@ -10,12 +11,24 @@ import SwiftData
 final class HistoryStore {
     let container: ModelContainer
     private let context: ModelContext
+    private let fetchVisible: @MainActor (ModelContext, FetchDescriptor<SpeechItem>) throws -> [SpeechItem]
+    private let saveContext: @MainActor (ModelContext) throws -> Void
+    private let logger = Logger(subsystem: "sh.sayit.mac.agent", category: "history")
     private let directories: AppDirectories
     private let titleGenerator = SpeechTitleGenerator()
-    @ObservationIgnored var onRemoval: (@MainActor (Set<UUID>) throws -> Void)?
+    @ObservationIgnored var onRemoval: (@MainActor (Set<UUID>, () throws -> Void) throws -> Void)?
     private(set) var items: [HistoryItemSnapshot] = []
+    private(set) var revision: UInt64 = 0
 
-    init(directories: AppDirectories) throws {
+    init(
+        directories: AppDirectories,
+        fetchVisible: @escaping @MainActor (ModelContext, FetchDescriptor<SpeechItem>) throws -> [SpeechItem] = {
+            try $0.fetch($1)
+        },
+        saveContext: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() }
+    ) throws {
+        self.fetchVisible = fetchVisible
+        self.saveContext = saveContext
         self.directories = directories
         let configuration = ModelConfiguration(
             "SayItHistory",
@@ -70,8 +83,7 @@ final class HistoryStore {
             characterCount: request.cleanedText.characterCount
         )
         context.insert(item)
-        try context.save()
-        try reload()
+        try saveChanges()
     }
 
     func complete(
@@ -81,9 +93,11 @@ final class HistoryStore {
         audioByteCount: Int64,
         spokenChunks: [PlaybackTextChunk] = []
     ) throws {
-        guard let item = try item(with: id) else {
-            // The archive can finish after its generating row was removed.
-            if audioRelativePath == AudioArchive.recordingName(for: id) {
+        let row = try item(with: id)
+        guard let item = row, item.stateRawValue == SpeechItemState.generating.rawValue else {
+            // A terminal outcome or removal can win the race with the archive.
+            if audioRelativePath == AudioArchive.recordingName(for: id),
+               row?.audioRelativePath != audioRelativePath {
                 try FileManager.default.removeItem(
                     at: directories.historyAudio.appending(path: audioRelativePath)
                 )
@@ -96,8 +110,7 @@ final class HistoryStore {
         item.audioByteCount = audioByteCount
         item.stateRawValue = SpeechItemState.completed.rawValue
         item.updatedAt = .now
-        try context.save()
-        try reload()
+        try saveChanges()
     }
 
     func playbackTiming(id: UUID) throws -> [PlaybackTextChunk] {
@@ -120,8 +133,48 @@ final class HistoryStore {
         return chunks
     }
 
+    func reconcile(_ outcome: SpeechQueue.HistoryReconciliation) {
+        switch outcome {
+        case .interrupted(let ids):
+            for id in ids {
+                do {
+                    try markIncomplete(id: id, state: .canceled)
+                } catch {
+                    logger.error("Could not reconcile interrupted speech history")
+                }
+            }
+        case .canceled(let id):
+            settlePending(id: id, state: .canceled)
+        case .failed(let id, let code):
+            settlePending(id: id, state: .failed, code: code)
+        }
+    }
+
+    enum Settlement: Equatable {
+        case unchanged
+        case saved
+        case writeFailed
+    }
+
+    @discardableResult
+    func settlePending(id: UUID, state: SpeechItemState, code: String? = nil) -> Settlement {
+        do {
+            guard let item = try item(with: id),
+                  item.stateRawValue == SpeechItemState.generating.rawValue else { return .unchanged }
+            try markIncomplete(item, state: state, code: code)
+            return .saved
+        } catch {
+            logger.error("Could not settle pending speech history")
+            return .writeFailed
+        }
+    }
+
     func markIncomplete(id: UUID, state: SpeechItemState, code: String? = nil) throws {
         guard let item = try item(with: id) else { return }
+        try markIncomplete(item, state: state, code: code)
+    }
+
+    private func markIncomplete(_ item: SpeechItem, state: SpeechItemState, code: String?) throws {
         if let relativePath = item.audioRelativePath {
             try? FileManager.default.removeItem(
                 at: directories.historyAudio.appending(path: relativePath)
@@ -134,16 +187,14 @@ final class HistoryStore {
         item.stateRawValue = state.rawValue
         item.failureCode = code
         item.updatedAt = .now
-        try context.save()
-        try reload()
+        try saveChanges()
     }
 
     func togglePinned(id: UUID) throws {
         guard let item = try item(with: id) else { return }
         item.isPinned.toggle()
         item.updatedAt = .now
-        try context.save()
-        try reload()
+        try saveChanges()
     }
 
     func remove(id: UUID) throws {
@@ -159,7 +210,15 @@ final class HistoryStore {
         var ids = Set(stored.map(\.id))
         // A claimed job can still be parsing its input before begin creates a row.
         if let activeJobID { ids.insert(activeJobID) }
-        if !ids.isEmpty { try onRemoval?(ids) }
+        guard !ids.isEmpty else { return }
+        if let onRemoval {
+            try onRemoval(ids) { try delete(stored) }
+        } else {
+            try delete(stored)
+        }
+    }
+
+    private func delete(_ stored: [SpeechItem]) throws {
         guard !stored.isEmpty else { return }
         for item in stored {
             if let relativePath = item.audioRelativePath {
@@ -172,8 +231,7 @@ final class HistoryStore {
         for item in stored {
             context.delete(item)
         }
-        try context.save()
-        try reload()
+        try saveChanges()
     }
 
     func enforceRetention(period: RetentionPeriod, quotaBytes: Int64) throws {
@@ -215,13 +273,30 @@ final class HistoryStore {
         return try context.fetch(descriptor).first
     }
 
+    private func saveChanges() throws {
+        do {
+            try saveContext(context)
+        } catch {
+            context.rollback()
+            logger.error("Speech history could not be saved")
+            throw error
+        }
+        revision &+= 1
+        // A refresh error after commit must not invalidate a saved recording.
+        do {
+            try reload()
+        } catch {
+            logger.error("Could not reload saved speech history")
+        }
+    }
+
     private func reload() throws {
         var descriptor = FetchDescriptor<SpeechItem>(
             sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
         )
         descriptor.fetchLimit = 500
         var repairedTitle = false
-        items = try context.fetch(descriptor).map {
+        items = try fetchVisible(context, descriptor).map {
             let storedTitle = titleGenerator.title(from: $0.title)
             let title = storedTitle == SpeechTitleGenerator.fallbackTitle
                 ? titleGenerator.title(from: $0.cleanedText)
