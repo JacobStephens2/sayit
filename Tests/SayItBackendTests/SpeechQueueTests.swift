@@ -253,9 +253,12 @@ struct SpeechQueueTests {
     func detachedWorkOnlyAcceptsCancellationAndTerminalJobsKeepTheirOutcome() throws {
         let fixture = try TemporaryBackendFixture()
         defer { fixture.remove() }
-        let queue = SpeechQueue(
-            journalStore: JobJournalStore(directory: fixture.directories.applicationSupport)
-        ) { _ in }
+        let store = JobJournalStore(directory: fixture.directories.applicationSupport)
+        var outcomes: [SpeechQueue.HistoryReconciliation] = []
+        let queue = SpeechQueue(journalStore: store) { reconciliation in
+            outcomes.append(reconciliation)
+            #expect(store.load()?.jobs.filter { $0.state.isTerminal }.count == outcomes.count - 1)
+        }
 
         let active = try submit("Fading out", to: queue)
         #expect(queue.claimNext()?.id == active.id)
@@ -270,6 +273,7 @@ struct SpeechQueueTests {
         #expect(!queue.finishActive(active.id, as: .completed))
         #expect(!queue.cancelWaitingJob(active.id))
         #expect(!queue.finishCancellation(next.id))
+        #expect(outcomes.isEmpty)
         #expect(queue.finishCancellation(active.id))
         #expect(!queue.finishCancellation(active.id))
         #expect(queue.activeJobID == next.id)
@@ -284,6 +288,31 @@ struct SpeechQueueTests {
         #expect(queue.jobs.first?.errorMessage == "Failed")
         #expect(queue.jobs.last?.progress == 0.4)
         #expect(queue.jobs.last?.finishedAt != nil)
+        #expect(outcomes == [.canceled(active.id), .failed(next.id, code: "synthesis.failed")])
+    }
+
+    @Test
+    func waitingPreviewRemovedAndCompletedJobsSkipLiveReconciliation() throws {
+        let fixture = try TemporaryBackendFixture()
+        defer { fixture.remove() }
+        let store = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let queue = SpeechQueue(journalStore: store) { _ in
+            Issue.record("Unexpected history reconciliation")
+        }
+        let waiting = try submit("Waiting", to: queue)
+        #expect(queue.cancelWaitingJob(waiting.id))
+        let preview = try queue.submit(
+            SpeechSubmission(text: "Preview", source: .preview), title: "Preview"
+        )
+        #expect(queue.claimNext()?.id == preview.id)
+        #expect(queue.finishActive(preview.id, as: .canceled))
+        let removed = try submit("Removed", to: queue)
+        #expect(queue.claimNext()?.id == removed.id)
+        try queue.removeHistoryText(for: [removed.id])
+        #expect(queue.finishActive(removed.id, as: .failed(code: "synthesis.failed", message: "Removed")))
+        let completed = try submit("Done", to: queue)
+        #expect(queue.claimNext()?.id == completed.id)
+        #expect(queue.finishActive(completed.id, as: .completed))
     }
 
     @Test
@@ -314,10 +343,10 @@ struct SpeechQueueTests {
         try LegacySpeechJobJournalFixture.write(to: directory)
         let store = JobJournalStore(directory: directory)
         let ids = try LegacySpeechJobJournalFixture.orderedIDs()
-        var interrupted: [UUID] = []
-        let queue = SpeechQueue(journalStore: store) { interrupted = $0 }
+        var recovery: SpeechQueue.HistoryReconciliation?
+        let queue = SpeechQueue(journalStore: store) { recovery = $0 }
 
-        #expect(interrupted == [ids[1], ids[3]])
+        #expect(recovery == .interrupted([ids[1], ids[3]]))
         #expect(queue.jobs.map(\.id) == ids)
         #expect(queue.jobs.map(\.state) == [.completed, .canceled, .canceled, .canceled, .failed])
         #expect(queue.jobs.allSatisfy { $0.finishedAt != nil })
@@ -336,7 +365,7 @@ struct SpeechQueueTests {
         #expect(!rewritten.contains("pendingJobs"))
         #expect(checkpoint.queuedJobIDs.isEmpty)
         #expect(checkpoint.activeJobID == nil)
-        let restarted = SpeechQueue(journalStore: store) { #expect($0.isEmpty) }
+        let restarted = SpeechQueue(journalStore: store) { #expect($0 == .interrupted([])) }
         #expect(restarted.jobs.map(\.state) == queue.jobs.map(\.state))
         #expect(restarted.claimNext() == nil)
     }
@@ -356,8 +385,8 @@ struct SpeechQueueTests {
             activeJobID: interrupted.id
         ))
 
-        let queue = SpeechQueue(journalStore: store) { ids in
-            #expect(ids == [interrupted.id])
+        let queue = SpeechQueue(journalStore: store) { reconciliation in
+            #expect(reconciliation == .interrupted([interrupted.id]))
             #expect(store.load()?.activeJobID == interrupted.id)
         }
         #expect(queue.jobs.map(\.id) == terminal.map(\.id))

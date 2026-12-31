@@ -94,7 +94,6 @@ public final class SayItBackendService: SayItService {
         }
     }
     private var modelsRevision: UInt64 = 0
-    private var historyRevision: UInt64 = 0
     private var diagnosticsRevision: UInt64 = 0
     private var voicesRevision: UInt64 = 0
     private var voiceStudioTask: Task<Void, Never>?
@@ -173,10 +172,8 @@ public final class SayItBackendService: SayItService {
 
         self.catalog = catalog
         self.settingsStore = settingsStore
-        speechQueue = SpeechQueue(journalStore: jobJournalStore) { interruptedIDs in
-            for id in interruptedIDs {
-                try? history.markIncomplete(id: id, state: .canceled)
-            }
+        speechQueue = SpeechQueue(journalStore: jobJournalStore) { [weak history] outcome in
+            history?.reconcile(outcome)
         }
         history.onRemoval = speechQueue.removeHistoryText
         self.history = history
@@ -586,17 +583,14 @@ public final class SayItBackendService: SayItService {
             return .accepted
         case .toggleHistoryPinned(let id):
             try history.togglePinned(id: id)
-            historyRevision &+= 1
             revision &+= 1
             return .accepted
         case .deleteHistory(let id):
             try history.remove(id: id)
-            historyRevision &+= 1
             revision &+= 1
             return .accepted
         case .clearHistory:
             try history.removeAll(including: speechQueue.activeJobID)
-            historyRevision &+= 1
             revision &+= 1
             return .accepted
         case .diagnostics:
@@ -1714,7 +1708,6 @@ public final class SayItBackendService: SayItService {
         activeRequest = request
         if submission.source != .preview && speechQueue.keepsHistory(for: id) {
             try history.begin(request)
-            historyRevision &+= 1
         }
 
         playback.prepare(
@@ -1831,48 +1824,56 @@ public final class SayItBackendService: SayItService {
                 updateJob(request.id, state: .playing, progress: playbackProgress)
             }
             if request.source != .preview && speechQueue.keepsHistory(for: request.id) {
-                try await archiveCompletedRequest(request)
+                await archiveCompletedRequest(request)
             }
-            activeRequest = nil
+            if activeRequest?.id == request.id { activeRequest = nil }
         case .cancelled:
             throw CancellationError()
         }
     }
 
-    private func archiveCompletedRequest(_ request: SpeechRequest) async throws {
+    private func archiveCompletedRequest(_ request: SpeechRequest) async {
         let spokenChunks = transcript.chunks
+        var unsavedRecording: String?
         do {
             let archive = try await playback.archive(using: audioArchive)
-            do {
-                try history.complete(
-                    id: request.id,
-                    duration: archive.duration,
-                    audioRelativePath: archive.relativePath,
-                    audioByteCount: archive.byteCount,
-                    spokenChunks: spokenChunks
-                )
-                historyRevision &+= 1
-            } catch {
+            guard canAcceptArchive(for: request.id) else {
                 await audioArchive.remove(relativePath: archive.relativePath)
-                throw error
+                return
             }
-        } catch {
-            try? history.markIncomplete(
+            unsavedRecording = archive.relativePath
+            let previousRevision = history.revision
+            try history.complete(
                 id: request.id,
-                state: .failed,
-                code: "history.audio_archive_failed"
+                duration: archive.duration,
+                audioRelativePath: archive.relativePath,
+                audioByteCount: archive.byteCount,
+                spokenChunks: spokenChunks
             )
-            historyRevision &+= 1
+            if history.revision != previousRevision { revision &+= 1 }
+        } catch {
+            let code = "history.audio_archive_failed"
+            let recordedFailure = canAcceptArchive(for: request.id)
+                && history.settlePending(id: request.id, state: .failed, code: code)
+            if recordedFailure { revision &+= 1 }
+            if let unsavedRecording {
+                await audioArchive.remove(relativePath: unsavedRecording)
+            }
+            guard recordedFailure else { return }
             await diagnostics.record(
                 DiagnosticEvent(
                     severity: .error,
                     category: .history,
-                    code: "history.audio_archive_failed",
+                    code: code,
                     modelID: request.model.id
                 )
             )
             diagnosticsRevision &+= 1
         }
+    }
+
+    private func canAcceptArchive(for id: UUID) -> Bool {
+        !Task.isCancelled && speechQueue.activeJobID == id && speechQueue.keepsHistory(for: id)
     }
 
     private func cancelJob(_ id: UUID) async {
@@ -1910,7 +1911,6 @@ public final class SayItBackendService: SayItService {
         }
         isCancelingActiveSpeech = true
         let task = jobTask
-        let request = activeRequest
         task?.cancel()
         resumePlaybackCompletion(for: id, with: .idle)
         stopSynthesisWatchdog(for: id)
@@ -1919,10 +1919,6 @@ public final class SayItBackendService: SayItService {
         revision &+= 1
         if stopPlayback {
             await playback.stopSmoothly(forModelSwitch: forModelSwitch)
-        }
-        if let request, request.source != .preview {
-            try? history.markIncomplete(id: request.id, state: .canceled)
-            historyRevision &+= 1
         }
         statusText = playback.state == .playing ? "Playing" : "Ready to speak"
         if speechQueue.finishCancellation(id) {
@@ -1983,14 +1979,6 @@ public final class SayItBackendService: SayItService {
             errorCode = "playback.failed"
         } else {
             errorCode = "synthesis.failed"
-        }
-        if let request = activeRequest, request.source != .preview {
-            try? history.markIncomplete(
-                id: request.id,
-                state: .failed,
-                code: errorCode
-            )
-            historyRevision &+= 1
         }
         errorMessage = error.localizedDescription
         await diagnostics.record(
@@ -2222,7 +2210,7 @@ public final class SayItBackendService: SayItService {
                 .sorted(),
             settings: settingsStore.value,
             modelsRevision: modelsRevision,
-            historyRevision: historyRevision,
+            historyRevision: history.revision,
             diagnosticsRevision: diagnosticsRevision,
             voicesRevision: voicesRevision,
             voiceStudio: voiceStudioSnapshot
@@ -2916,7 +2904,6 @@ public final class SayItBackendService: SayItService {
                 period: retention,
                 quotaBytes: settings.historyQuotaBytes
             )
-            historyRevision &+= 1
         } catch {
             logger.error("History retention failed")
         }

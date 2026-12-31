@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import SayItCore
 import SayItProtocol
+import SwiftData
 import Testing
 @testable import SayItBackend
 
@@ -1554,6 +1555,91 @@ struct BackendServiceCommandTests {
         #expect(replaying.playback.currentTitle == "Saved title")
         #expect(jobs.first(where: { $0.id == active.id })?.state == .canceled)
         #expect(jobs.first(where: { $0.id == queued.id })?.state == .canceled)
+        let recordings = try history(await fixture.service.handle(.init(command: .history)))
+        #expect(!recordings.contains { $0.id == queued.id })
+    }
+
+    @Test("Preview, deletion and clearing leave no history after synthesis exits",
+          arguments: [SpeechJobSource.preview, .frontend, .service])
+    func noHistoryAfterCancellation(source: SpeechJobSource) async throws {
+        let gate = BackendSynthesisEventGate()
+        let fixture = try ServiceFixture(
+            synthesizesAudio: true,
+            synthesisEventGate: gate,
+            synthesisScript: { _ in [[.cancelled]] }
+        )
+        defer { fixture.remove() }
+        try fixture.seedInstallation(modelID: fixture.seedModelID)
+        await fixture.service.start()
+        let job = try submittedJob(await fixture.service.handle(.init(command: .submit(
+            SpeechSubmission(text: "Discard while generating.", source: source)
+        ))))
+        _ = try await waitForServiceSnapshot(fixture.service) {
+            $0.activeJob?.id == job.id && $0.activeJob?.state == .synthesizing
+        }
+        if source != .preview {
+            let command: ServiceCommand = source == .frontend ? .deleteHistory(job.id) : .clearHistory
+            #expect(isAccepted(await fixture.service.handle(.init(command: command))))
+        }
+        let before = try snapshot(await fixture.service.handle(.init(command: .snapshot)))
+        await gate.releaseAll()
+        try await waitForJobState(.canceled, id: job.id, service: fixture.service)
+        let after = try snapshot(await fixture.service.handle(.init(command: .snapshot)))
+        #expect(after.historyRevision == before.historyRevision)
+        let items = try history(await fixture.service.handle(.init(command: .history)))
+        #expect(items.isEmpty)
+    }
+
+    @Test("User and synthesizer cancellation both settle generating history", arguments: [true, false])
+    func cancellationDuringSynthesis(explicit: Bool) async throws {
+        let gate = BackendSynthesisEventGate()
+        let fixture = try ServiceFixture(
+            synthesizesAudio: true,
+            synthesisEventGate: gate,
+            synthesisScript: { _ in [[.cancelled]] }
+        )
+        defer { fixture.remove() }
+        try fixture.seedInstallation(modelID: fixture.seedModelID)
+        await fixture.service.start()
+        let job = try submittedJob(await fixture.service.handle(.init(command: .submit(
+            SpeechSubmission(text: "Cancel while generating.", source: .service)
+        ))))
+        let generating = try await waitForServiceSnapshot(fixture.service) {
+            $0.activeJob?.id == job.id && $0.activeJob?.state == .synthesizing
+        }
+        if explicit {
+            _ = await fixture.service.handle(.init(command: .cancelJob(job.id)))
+        }
+        await gate.releaseAll()
+        try await waitForJobState(.canceled, id: job.id, service: fixture.service)
+        let terminal = try snapshot(await fixture.service.handle(.init(command: .snapshot)))
+        #expect(terminal.historyRevision > generating.historyRevision)
+        let items = try history(await fixture.service.handle(.init(command: .history)))
+        #expect(items.first { $0.id == job.id }?.state == SpeechItemState.canceled.rawValue)
+    }
+
+    @Test("A failed archive reports its own diagnostic while playback finishes")
+    func archiveFailureAllowsPlaybackToFinish() async throws {
+        let fixture = try ServiceFixture(synthesizesAudio: true)
+        defer { fixture.remove() }
+        try fixture.seedInstallation(modelID: fixture.seedModelID)
+        await fixture.service.start()
+        let directory = fixture.directories.historyAudio
+        try FileManager.default.removeItem(at: directory)
+        try Data([1]).write(to: directory)
+        let job = try submittedJob(await fixture.service.handle(.init(command: .submit(
+            SpeechSubmission(text: "Keep playing.", source: .service)
+        ))))
+        _ = try await waitForServiceSnapshot(fixture.service) {
+            $0.activeJob?.id == job.id && $0.playback.state == PlaybackState.playing.rawValue
+        }
+        fixture.playbackFixture.audioOutput.completeAllBuffers()
+        try await waitForJobState(.completed, id: job.id, service: fixture.service)
+        let diagnostics = try diagnosticList(await fixture.service.handle(.init(command: .diagnostics)))
+        #expect(diagnostics.contains { $0.code == "history.audio_archive_failed" })
+        try FileManager.default.removeItem(at: directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try fixture.expectHistoryFailure(code: "history.audio_archive_failed", id: job.id)
     }
 
     @Test("A synthesis progress timeout fails the stalled job")
@@ -1562,7 +1648,7 @@ struct BackendServiceCommandTests {
         let fixture = try ServiceFixture(
             synthesizesAudio: true,
             synthesisEventGate: gate,
-            synthesisStallTimeout: .milliseconds(100)
+            synthesisStallTimeout: .milliseconds(500)
         )
         defer { fixture.remove() }
         try fixture.seedInstallation(modelID: fixture.seedModelID)
@@ -1581,6 +1667,12 @@ struct BackendServiceCommandTests {
                 )
             )
         )
+        let generating = try await waitForServiceSnapshot(fixture.service) {
+            $0.activeJob?.id == stalled.id && $0.playback.generatedDuration >= 1
+        }
+        let before = try history(await fixture.service.handle(.init(command: .history)))
+        #expect(before.first { $0.id == stalled.id }?.state == SpeechItemState.generating.rawValue)
+
         try await waitForTerminalJob(stalled.id, service: fixture.service)
         let jobs = try jobList(
             await fixture.service.handle(.init(command: .jobs))
@@ -1591,8 +1683,30 @@ struct BackendServiceCommandTests {
             jobs.first(where: { $0.id == stalled.id })?.errorCode
                 == "synthesis.stalled"
         )
-        await gate.releaseNext()
-        await gate.releaseNext()
+        let terminal = try snapshot(await fixture.service.handle(.init(command: .snapshot)))
+        #expect(terminal.historyRevision > generating.historyRevision)
+        let after = try history(await fixture.service.handle(.init(command: .history)))
+        let failed = try #require(after.first { $0.id == stalled.id })
+        #expect(failed.state == SpeechItemState.failed.rawValue)
+        #expect(!failed.hasAudio)
+
+        await gate.releaseAll()
+        let next = try submittedJob(await fixture.service.handle(.init(command: .submit(
+            SpeechSubmission(text: "Next.", source: .service)
+        ))))
+        _ = try await waitForServiceSnapshot(fixture.service) {
+            $0.activeJob?.id == next.id && $0.playback.state == PlaybackState.playing.rawValue
+        }
+        fixture.playbackFixture.audioOutput.completeAllBuffers()
+        try await waitForTerminalJob(next.id, service: fixture.service)
+        let advanced = try jobList(await fixture.service.handle(.init(command: .jobs)))
+        #expect(advanced.first { $0.id == next.id }?.state == .completed)
+        await fixture.service.shutdown()
+
+        let journal = JobJournalStore(directory: fixture.directories.applicationSupport)
+        let restarted = SpeechQueue(journalStore: journal) { _ in }
+        #expect(restarted.jobs.first { $0.id == stalled.id }?.errorCode == "synthesis.stalled")
+        try fixture.expectHistoryFailure(code: "synthesis.stalled", id: stalled.id)
     }
 
     @Test("Synthesis forwards multiline source ranges without rematching text")
@@ -2335,6 +2449,9 @@ struct BackendServiceCommandTests {
             )
         }
 
+        let beforeLoading = try history(await fixture.service.handle(.init(command: .history)))
+        let existingID = try #require(fixture.historyID)
+        #expect(beforeLoading.map(\.id) == [existingID])
         let loadFailure = try await terminalErrorCode(
             for: SpeechSubmission(
                 text: "Valid preset reaches model loading.",
@@ -2347,6 +2464,7 @@ struct BackendServiceCommandTests {
             service: fixture.service
         )
         #expect(loadFailure == "synthesis.failed")
+        try await fixture.expectLatestJobFailure(code: "synthesis.failed")
         #expect(fixture.playback.rate == 1.25)
         let failedSnapshot = try snapshot(
             await fixture.service.handle(.init(command: .snapshot))
@@ -2405,6 +2523,7 @@ struct BackendServiceCommandTests {
         )
 
         #expect(errorCode == "playback.failed")
+        try await fixture.expectLatestJobFailure(code: "playback.failed")
         let diagnostics = try diagnosticList(
             await fixture.service.handle(.init(command: .diagnostics))
         )
@@ -2997,6 +3116,22 @@ private final class ServiceFixture {
             modelID: modelID,
             paused: paused
         )
+    }
+
+    func expectLatestJobFailure(code: String) async throws {
+        let jobs = try jobList(await service.handle(.init(command: .jobs)))
+        let job = try #require(jobs.first)
+        #expect(job.errorCode == code)
+        try expectHistoryFailure(code: code, id: job.id)
+    }
+
+    func expectHistoryFailure(code: String, id: UUID) throws {
+        let reopened = try HistoryStore(directories: directories)
+        let stored = try ModelContext(reopened.container).fetch(FetchDescriptor<SpeechItem>())
+        let item = try #require(stored.first { $0.id == id })
+        #expect(item.stateRawValue == SpeechItemState.failed.rawValue)
+        #expect(item.failureCode == code)
+        #expect(item.audioRelativePath == nil)
     }
 
     func seedInstallation(modelID: String) throws {

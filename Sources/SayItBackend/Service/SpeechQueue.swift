@@ -15,10 +15,16 @@ final class SpeechQueue {
         case awaitingConfirmation
     }
 
-    enum TerminalOutcome {
+    enum TerminalOutcome: Sendable {
         case completed
         case canceled
         case failed(code: String, message: String)
+    }
+
+    enum HistoryReconciliation: Equatable {
+        case interrupted([UUID])
+        case canceled(UUID)
+        case failed(UUID, code: String)
     }
 
     struct Snapshot {
@@ -38,6 +44,7 @@ final class SpeechQueue {
     private static let terminalHistoryLimit = 500
 
     private let journalStore: JobJournalStore
+    private let reconcileHistory: @MainActor (HistoryReconciliation) -> Void
     private let logger = Logger(subsystem: "sh.sayit.mac.agent", category: "backend")
     private var records: [UUID: Record] = [:]
     private var submissionOrder: [UUID] = []
@@ -45,9 +52,13 @@ final class SpeechQueue {
     private var claimedID: UUID?
     private var cancelingIDs: Set<UUID> = []
 
-    init(journalStore: JobJournalStore, reconcileHistory: ([UUID]) -> Void) {
+    init(
+        journalStore: JobJournalStore,
+        reconcileHistory: @escaping @MainActor (HistoryReconciliation) -> Void
+    ) {
         self.journalStore = journalStore
-        recover(reconcileHistory: reconcileHistory)
+        self.reconcileHistory = reconcileHistory
+        recover()
     }
 
     var activeJobID: UUID? { claimedID }
@@ -182,9 +193,7 @@ final class SpeechQueue {
             return false
         }
         claimedID = nil
-        finish(record, as: outcome)
-        pruneTerminalHistory()
-        checkpoint()
+        finishClaimed(record, as: outcome)
         return true
     }
 
@@ -201,10 +210,24 @@ final class SpeechQueue {
         guard cancelingIDs.remove(id) != nil, let record = records[id] else {
             return false
         }
-        finish(record, as: .canceled)
+        finishClaimed(record, as: .canceled)
+        return true
+    }
+
+    private func finishClaimed(_ record: Record, as outcome: TerminalOutcome) {
+        finish(record, as: outcome)
+        if record.job.source != .preview && !record.historyRemoved {
+            switch outcome {
+            case .completed:
+                break
+            case .canceled:
+                reconcileHistory(.canceled(record.job.id))
+            case .failed(let code, _):
+                reconcileHistory(.failed(record.job.id, code: code))
+            }
+        }
         pruneTerminalHistory()
         checkpoint()
-        return true
     }
 
     func cancelWaitingJob(_ id: UUID) -> Bool {
@@ -312,7 +335,7 @@ final class SpeechQueue {
         return true
     }
 
-    private func recover(reconcileHistory: ([UUID]) -> Void) {
+    private func recover() {
         guard let journal = journalStore.load() else { return }
         var interruptedIDs: [UUID] = []
         var changed = journal.activeJobID != nil || !journal.queuedJobIDs.isEmpty
@@ -333,7 +356,7 @@ final class SpeechQueue {
 
         // Reconcile history before replacing the journal so another restart can
         // still find interrupted jobs if the process exits during cleanup.
-        reconcileHistory(interruptedIDs)
+        reconcileHistory(.interrupted(interruptedIDs))
         if pruneTerminalHistory() || changed { checkpoint() }
     }
 

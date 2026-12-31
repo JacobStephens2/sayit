@@ -41,7 +41,8 @@ scripted adapter in tests).
 # Backend speech queue
 
 **Speech queue** is the backend owner of speech job ordering, long-text
-confirmation, job status, and journal recovery.
+confirmation, job status, and journal recovery. It reconciles pending history
+when a speech job fails or is canceled.
 
 # Model installation
 
