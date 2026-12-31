@@ -11,18 +11,23 @@ import SwiftData
 final class HistoryStore {
     let container: ModelContainer
     private let context: ModelContext
+    private let fetchVisible: @MainActor (ModelContext, FetchDescriptor<SpeechItem>) throws -> [SpeechItem]
     private let saveContext: @MainActor (ModelContext) throws -> Void
     private let logger = Logger(subsystem: "sh.sayit.mac.agent", category: "history")
     private let directories: AppDirectories
     private let titleGenerator = SpeechTitleGenerator()
-    @ObservationIgnored var onRemoval: (@MainActor (Set<UUID>) throws -> Void)?
+    @ObservationIgnored var onRemoval: (@MainActor (Set<UUID>, () throws -> Void) throws -> Void)?
     private(set) var items: [HistoryItemSnapshot] = []
     private(set) var revision: UInt64 = 0
 
     init(
         directories: AppDirectories,
+        fetchVisible: @escaping @MainActor (ModelContext, FetchDescriptor<SpeechItem>) throws -> [SpeechItem] = {
+            try $0.fetch($1)
+        },
         saveContext: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() }
     ) throws {
+        self.fetchVisible = fetchVisible
         self.saveContext = saveContext
         self.directories = directories
         let configuration = ModelConfiguration(
@@ -145,16 +150,22 @@ final class HistoryStore {
         }
     }
 
+    enum Settlement: Equatable {
+        case unchanged
+        case saved
+        case writeFailed
+    }
+
     @discardableResult
-    func settlePending(id: UUID, state: SpeechItemState, code: String? = nil) -> Bool {
+    func settlePending(id: UUID, state: SpeechItemState, code: String? = nil) -> Settlement {
         do {
             guard let item = try item(with: id),
-                  item.stateRawValue == SpeechItemState.generating.rawValue else { return false }
+                  item.stateRawValue == SpeechItemState.generating.rawValue else { return .unchanged }
             try markIncomplete(item, state: state, code: code)
-            return true
+            return .saved
         } catch {
             logger.error("Could not settle pending speech history")
-            return false
+            return .writeFailed
         }
     }
 
@@ -199,7 +210,15 @@ final class HistoryStore {
         var ids = Set(stored.map(\.id))
         // A claimed job can still be parsing its input before begin creates a row.
         if let activeJobID { ids.insert(activeJobID) }
-        if !ids.isEmpty { try onRemoval?(ids) }
+        guard !ids.isEmpty else { return }
+        if let onRemoval {
+            try onRemoval(ids) { try delete(stored) }
+        } else {
+            try delete(stored)
+        }
+    }
+
+    private func delete(_ stored: [SpeechItem]) throws {
         guard !stored.isEmpty else { return }
         for item in stored {
             if let relativePath = item.audioRelativePath {
@@ -277,7 +296,7 @@ final class HistoryStore {
         )
         descriptor.fetchLimit = 500
         var repairedTitle = false
-        items = try context.fetch(descriptor).map {
+        items = try fetchVisible(context, descriptor).map {
             let storedTitle = titleGenerator.title(from: $0.title)
             let title = storedTitle == SpeechTitleGenerator.fallbackTitle
                 ? titleGenerator.title(from: $0.cleanedText)

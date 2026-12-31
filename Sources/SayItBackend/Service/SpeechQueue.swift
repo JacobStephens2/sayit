@@ -71,16 +71,18 @@ final class SpeechQueue {
         records[id]?.historyRemoved != true
     }
 
-    func removeHistoryText(for ids: Set<UUID>) throws {
+    // Redact the journal first. Only a committed deletion suppresses subsequent history writes.
+    func removeHistoryText(for ids: Set<UUID>, deleting: () throws -> Void) throws {
         for id in ids {
             guard var record = records[id] else { continue }
             record.job.title = SpeechTitleGenerator.fallbackTitle
             record.job.errorMessage = nil
-            record.historyRemoved = true
             records[id] = record
         }
         // A journal unavailable during recovery can still contain older job titles.
         try saveJournal()
+        try deleting()
+        for id in ids { records[id]?.historyRemoved = true }
     }
 
     private var waitingJobCount: Int {
@@ -215,16 +217,9 @@ final class SpeechQueue {
     }
 
     private func finishClaimed(_ record: Record, as outcome: TerminalOutcome) {
-        finish(record, as: outcome)
-        if record.job.source != .preview && !record.historyRemoved {
-            switch outcome {
-            case .completed:
-                break
-            case .canceled:
-                reconcileHistory(.canceled(record.job.id))
-            case .failed(let code, _):
-                reconcileHistory(.failed(record.job.id, code: code))
-            }
+        let reconciliation = finish(record, as: outcome)
+        if let reconciliation, record.job.source != .preview, !record.historyRemoved {
+            reconcileHistory(reconciliation)
         }
         pruneTerminalHistory()
         checkpoint()
@@ -295,21 +290,27 @@ final class SpeechQueue {
         }
     }
 
-    private func finish(_ record: Record, as outcome: TerminalOutcome) {
+    @discardableResult
+    private func finish(_ record: Record, as outcome: TerminalOutcome) -> HistoryReconciliation? {
         var job = record.job
+        let reconciliation: HistoryReconciliation?
         switch outcome {
         case .completed:
             job.state = .completed
             job.progress = 1
+            reconciliation = nil
         case .canceled:
             job.state = .canceled
+            reconciliation = .canceled(job.id)
         case .failed(let code, let message):
             job.state = .failed
             job.errorCode = code
             job.errorMessage = record.historyRemoved ? nil : message
+            reconciliation = .failed(job.id, code: code)
         }
         job.finishedAt = .now
         records[job.id] = Record(job: job, pending: nil)
+        return reconciliation
     }
 
     private func cancelWaitingRecords() -> Bool {

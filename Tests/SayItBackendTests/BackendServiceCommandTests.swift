@@ -860,7 +860,10 @@ struct BackendServiceCommandTests {
 
     @Test("History mutations publish a service event")
     func historyMutationsPublishRevision() async throws {
-        let fixture = try ServiceFixture(seedVoiceAndHistory: true)
+        let fixture = try ServiceFixture(
+            seedVoiceAndHistory: true,
+            extraHistory: [("Second entry", "Second entry", false)]
+        )
         defer { fixture.remove() }
         await fixture.service.start()
         let historyID = try #require(fixture.historyID)
@@ -922,6 +925,10 @@ struct BackendServiceCommandTests {
             cleared.snapshot.historyRevision
                 > deletion.snapshot.historyRevision
         )
+        _ = await fixture.service.handle(.init(command: .clearHistory))
+        let empty = try snapshot(await fixture.service.handle(.init(command: .snapshot)))
+        #expect(empty.revision > cleared.id)
+        #expect(empty.historyRevision == cleared.snapshot.historyRevision)
     }
 
     @Test("Clearing diagnostics publishes a service event")
@@ -1559,9 +1566,12 @@ struct BackendServiceCommandTests {
         #expect(!recordings.contains { $0.id == queued.id })
     }
 
-    @Test("Preview, deletion and clearing leave no history after synthesis exits",
-          arguments: [SpeechJobSource.preview, .frontend, .service])
-    func noHistoryAfterCancellation(source: SpeechJobSource) async throws {
+    enum CancellationPath: CaseIterable, Sendable {
+        case preview, delete, clear, explicit, synthesizer
+    }
+
+    @Test("Cancellation settles just the retained generating row", arguments: CancellationPath.allCases)
+    func cancellationDuringSynthesis(path: CancellationPath) async throws {
         let gate = BackendSynthesisEventGate()
         let fixture = try ServiceFixture(
             synthesizesAudio: true,
@@ -1571,51 +1581,32 @@ struct BackendServiceCommandTests {
         defer { fixture.remove() }
         try fixture.seedInstallation(modelID: fixture.seedModelID)
         await fixture.service.start()
+        let source: SpeechJobSource = path == .preview ? .preview : .service
         let job = try submittedJob(await fixture.service.handle(.init(command: .submit(
             SpeechSubmission(text: "Discard while generating.", source: source)
         ))))
         _ = try await waitForServiceSnapshot(fixture.service) {
             $0.activeJob?.id == job.id && $0.activeJob?.state == .synthesizing
         }
-        if source != .preview {
-            let command: ServiceCommand = source == .frontend ? .deleteHistory(job.id) : .clearHistory
+        if path == .delete || path == .clear {
+            let command: ServiceCommand = path == .delete ? .deleteHistory(job.id) : .clearHistory
             #expect(isAccepted(await fixture.service.handle(.init(command: command))))
         }
         let before = try snapshot(await fixture.service.handle(.init(command: .snapshot)))
-        await gate.releaseAll()
-        try await waitForJobState(.canceled, id: job.id, service: fixture.service)
-        let after = try snapshot(await fixture.service.handle(.init(command: .snapshot)))
-        #expect(after.historyRevision == before.historyRevision)
-        let items = try history(await fixture.service.handle(.init(command: .history)))
-        #expect(items.isEmpty)
-    }
-
-    @Test("User and synthesizer cancellation both settle generating history", arguments: [true, false])
-    func cancellationDuringSynthesis(explicit: Bool) async throws {
-        let gate = BackendSynthesisEventGate()
-        let fixture = try ServiceFixture(
-            synthesizesAudio: true,
-            synthesisEventGate: gate,
-            synthesisScript: { _ in [[.cancelled]] }
-        )
-        defer { fixture.remove() }
-        try fixture.seedInstallation(modelID: fixture.seedModelID)
-        await fixture.service.start()
-        let job = try submittedJob(await fixture.service.handle(.init(command: .submit(
-            SpeechSubmission(text: "Cancel while generating.", source: .service)
-        ))))
-        let generating = try await waitForServiceSnapshot(fixture.service) {
-            $0.activeJob?.id == job.id && $0.activeJob?.state == .synthesizing
-        }
-        if explicit {
+        if path == .explicit {
             _ = await fixture.service.handle(.init(command: .cancelJob(job.id)))
         }
         await gate.releaseAll()
         try await waitForJobState(.canceled, id: job.id, service: fixture.service)
         let terminal = try snapshot(await fixture.service.handle(.init(command: .snapshot)))
-        #expect(terminal.historyRevision > generating.historyRevision)
         let items = try history(await fixture.service.handle(.init(command: .history)))
-        #expect(items.first { $0.id == job.id }?.state == SpeechItemState.canceled.rawValue)
+        if path == .explicit || path == .synthesizer {
+            #expect(terminal.historyRevision > before.historyRevision)
+            #expect(items.first { $0.id == job.id }?.state == SpeechItemState.canceled.rawValue)
+        } else {
+            #expect(terminal.historyRevision == before.historyRevision)
+            #expect(items.isEmpty)
+        }
     }
 
     @Test("A failed archive reports its own diagnostic while playback finishes")
@@ -1625,6 +1616,7 @@ struct BackendServiceCommandTests {
         try fixture.seedInstallation(modelID: fixture.seedModelID)
         await fixture.service.start()
         let directory = fixture.directories.historyAudio
+        // Make recording writes fail without affecting the journal or the playback buffer.
         try FileManager.default.removeItem(at: directory)
         try Data([1]).write(to: directory)
         let job = try submittedJob(await fixture.service.handle(.init(command: .submit(

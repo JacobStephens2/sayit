@@ -1853,13 +1853,14 @@ public final class SayItBackendService: SayItService {
             if history.revision != previousRevision { revision &+= 1 }
         } catch {
             let code = "history.audio_archive_failed"
-            let recordedFailure = canAcceptArchive(for: request.id)
-                && history.settlePending(id: request.id, state: .failed, code: code)
-            if recordedFailure { revision &+= 1 }
+            let settlement: HistoryStore.Settlement = canAcceptArchive(for: request.id)
+                ? history.settlePending(id: request.id, state: .failed, code: code)
+                : .unchanged
+            if settlement == .saved { revision &+= 1 }
             if let unsavedRecording {
                 await audioArchive.remove(relativePath: unsavedRecording)
             }
-            guard recordedFailure else { return }
+            guard settlement != .unchanged else { return }
             await diagnostics.record(
                 DiagnosticEvent(
                     severity: .error,

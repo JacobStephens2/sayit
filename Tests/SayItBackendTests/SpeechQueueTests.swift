@@ -308,7 +308,7 @@ struct SpeechQueueTests {
         #expect(queue.finishActive(preview.id, as: .canceled))
         let removed = try submit("Removed", to: queue)
         #expect(queue.claimNext()?.id == removed.id)
-        try queue.removeHistoryText(for: [removed.id])
+        try queue.removeHistoryText(for: [removed.id]) {}
         #expect(queue.finishActive(removed.id, as: .failed(code: "synthesis.failed", message: "Removed")))
         let completed = try submit("Done", to: queue)
         #expect(queue.claimNext()?.id == completed.id)
