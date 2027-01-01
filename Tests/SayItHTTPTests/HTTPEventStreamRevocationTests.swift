@@ -154,7 +154,7 @@ private final class EventStreamFixture {
             uri: "/v1/events",
             method: .get,
             headers: bearer(token.secret)
-        ) { response in
+        ) { @Sendable response in
             #expect(response.status == .ok)
         }
         let body = try #require(await capture.take())
@@ -184,7 +184,7 @@ private final class EventStreamFixture {
             uri: "/v1/state",
             method: .get,
             headers: bearer(token.secret)
-        ) { response in
+        ) { @Sendable response in
             #expect(response.status == .unauthorized)
         }
     }

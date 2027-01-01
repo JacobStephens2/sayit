@@ -82,7 +82,7 @@ final class ModelInstallationSession {
         }
 
         beginQueued(model, generation: generation)
-        let task = Task { [weak self] in
+        let task = Task<Void, Never> { [weak self] in
             await self?.performCatalogInstall(model, generation: generation)
         }
         acquisition = task
